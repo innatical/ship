@@ -1,0 +1,17 @@
+[package]
+name = "innship-core"
+description = "Manifests, versions, ML-DSA-65 signatures and private build encryption shared by ship and innship-update."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+ml-dsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "innship"
+description = "ship: sign, publish, promote and revoke releases of self-updating apps, and sign and notarize them for macOS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ship"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.3"
+innship-core.workspace = true
+rusty-s3 = "0.12"
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.9"
+ureq.workspace = true
+url = "2"
+
+[dev-dependencies]
+innship-core.workspace = true
+innship-update.workspace = true

@@ -1,0 +1,31 @@
+{
+  "secret": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "name": "example-app",
+  "build": "AAECAwQFBgcICQoLDA0ODw",
+  "key": "0ac0673fbfa80a7bccd84192dd8e3c4485cadd8cca2a83f0270ea8672c5a81aa",
+  "prefix": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2",
+  "vectors": [
+    {
+      "size": 0,
+      "sealedSize": 16,
+      "sealedSha256": "eca5fee0806a08cf85c3089571a11cf474cb976db0e902c342bb11325f89fa65",
+      "sealed": "a8b2b2cb05e83428eaaf21ba43cdf3e5"
+    },
+    {
+      "size": 5,
+      "sealedSize": 21,
+      "sealedSha256": "405cbe072ac6ef89e6c09fce8aa718c49a9ab45f1062d7be22f804df287d4a85",
+      "sealed": "39bbdd650799f8f6d6539821d7a70f20c40f7e8bfa"
+    },
+    {
+      "size": 65536,
+      "sealedSize": 65552,
+      "sealedSha256": "9128d9a62f6617e3e0283600fdc740de8a866ab1aedffce022958d85e43d2b3c"
+    },
+    {
+      "size": 65539,
+      "sealedSize": 65571,
+      "sealedSha256": "b02a0e1011694fa3514672dbcc1419116d8a2f1a229734b1c6ab81c6cf550f20"
+    }
+  ]
+}

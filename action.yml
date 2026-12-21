@@ -1,0 +1,28 @@
+name: ship
+description: Sign, publish, promote and revoke releases of self-updating apps, and sign and notarize them for macOS.
+author: innatical
+branding:
+  icon: package
+  color: purple
+inputs:
+  args:
+    description: The arguments to run ship with, such as `publish --version 1.2.3 dist/*`. They're read by bash, so quotes and globs work.
+    required: true
+  version:
+    description: The ship version to install, such as 0.1.0, or latest.
+    required: false
+    default: latest
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SHIP_INSTALL_VERSION: ${{ inputs.version }}
+      run: |
+        if ! command -v ship >/dev/null; then
+          bash "$GITHUB_ACTION_PATH/setup/install.sh" "$SHIP_INSTALL_VERSION"
+        fi
+    - shell: bash
+      env:
+        SHIP_ARGS: ${{ inputs.args }}
+      run: eval "ship $SHIP_ARGS"

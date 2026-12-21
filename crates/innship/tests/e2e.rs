@@ -1,0 +1,336 @@
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use innship_update::{KeyRequest, Updater, content_key, decode_key};
+
+const SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+const CONTEXT: &str = "example-app/v1\n";
+const CONTENT_SECRET: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
+
+struct Project {
+    dir: PathBuf,
+    public: String,
+}
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ship-e2e-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        let public = innship_core::SecretKey::parse(SEED).unwrap().public().encode();
+        fs::write(dir.join("example.pub"), format!("{public}\n")).unwrap();
+        let store = dir.join("store");
+        fs::write(
+            dir.join("ship.toml"),
+            format!(
+                "name = \"example-app\"\ncontext = \"example-app/v1\\n\"\npublic_key = \"example.pub\"\nstorage = \"file://{}\"\n",
+                store.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        Self { dir, public }
+    }
+
+    fn ship(&self, args: &[&str]) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_ship"))
+            .args(args)
+            .current_dir(&self.dir)
+            .env("SHIP_SIGNING_KEY", SEED)
+            .env("SHIP_CONTENT_SECRET", CONTENT_SECRET)
+            .env_remove("SHIP_STORAGE")
+            .env_remove("SHIP_CONFIG")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "ship {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn publish(&self, version: &str, file: &str, contents: &[u8]) {
+        let path = self.dir.join("dist").join(file);
+        fs::write(&path, contents).unwrap();
+        self.ship(&["publish", "--version", version, path.to_str().unwrap()]);
+    }
+
+    fn serve(&self) -> String {
+        let root = self.dir.join("store");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/');
+                let mut stream = &stream;
+                match fs::read(root.join(path)) {
+                    Ok(body) => {
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        stream.write_all(&body).unwrap();
+                    }
+                    Err(_) => write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap(),
+                }
+            }
+        });
+        format!("http://{address}")
+    }
+
+    fn updater(&self, base: &str, current: &str, asset: &str, installed: &Path) -> Updater {
+        Updater::new("example-app", base, &self.public, CONTEXT)
+            .unwrap()
+            .current(Some(current))
+            .asset(asset)
+            .install_path(installed)
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn publishes_and_updates_a_single_file_app() {
+    let project = Project::new("file");
+    let asset = "example-app-linux-x86_64.AppImage";
+    project.publish("v1.0.0", asset, b"one");
+    project.publish("v1.1.0", asset, b"one point one");
+    project.ship(&["sign", "dist/example-app-linux-x86_64.AppImage"]);
+    project.ship(&["verify", "dist/example-app-linux-x86_64.AppImage"]);
+    let base = project.serve();
+
+    let installed = project.dir.join("example-app.AppImage");
+    fs::write(&installed, b"one").unwrap();
+    let updater = project.updater(&base, "1.0.0", asset, &installed);
+    let update = updater.check().unwrap().expect("1.1.0 is offered");
+    assert_eq!(update.version, "1.1.0");
+    let staged = updater.prepare(&update).unwrap();
+    assert_eq!(fs::read(staged.path()).unwrap(), b"one point one");
+    staged.swap().unwrap();
+    assert_eq!(fs::read(&installed).unwrap(), b"one point one");
+    updater.tidy();
+    assert!(!project.dir.join(".example-app.AppImage.new").exists());
+
+    assert!(project.updater(&base, "1.1.0", asset, &installed).check().unwrap().is_none());
+    assert!(
+        project
+            .updater(&base, "1.0.0", "missing.exe", &installed)
+            .check()
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        Updater::new("example-app", &base, &project.public, "other/v1\n")
+            .unwrap()
+            .current(Some("1.0.0"))
+            .asset(asset)
+            .install_path(&installed)
+            .check()
+            .is_err()
+    );
+    assert!(project.updater(&base, "1.0.0", asset, &installed).channel("beta").check().is_err());
+
+    project.ship(&["revoke", "1.1.0"]);
+    let update = project
+        .updater(&base, "1.1.0", asset, &installed)
+        .check()
+        .unwrap()
+        .expect("revoked clients move back");
+    assert_eq!(update.version, "1.0.0");
+    assert!(project.updater(&base, "1.0.0", asset, &installed).check().unwrap().is_none());
+
+    project.publish("1.2.0-beta.1", asset, b"beta");
+    project.ship(&["promote", "1.0.0", "--to", "canary"]);
+    let status = project.ship(&["status"]);
+    assert!(status.contains("beta         1.2.0-beta.1"), "{status}");
+    assert!(status.contains("1.1.0                    revoked"), "{status}");
+    let beta = project.updater(&base, "1.0.0", asset, &installed).channel("beta");
+    assert_eq!(beta.check().unwrap().unwrap().version, "1.2.0-beta.1");
+}
+
+#[test]
+fn rejects_a_tampered_download() {
+    let project = Project::new("tamper");
+    let asset = "example-app-windows-x86_64.exe";
+    project.publish("2.0.0", asset, b"real");
+    fs::write(project.dir.join("store/2.0.0").join(asset), b"evil").unwrap();
+    let base = project.serve();
+    let installed = project.dir.join("example-app.exe");
+    fs::write(&installed, b"old").unwrap();
+    let updater = project.updater(&base, "1.0.0", asset, &installed);
+    let update = updater.check().unwrap().unwrap();
+    assert!(updater.prepare(&update).is_err());
+    assert_eq!(fs::read(&installed).unwrap(), b"old");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stages_mac_apps_from_dmg_and_zip() {
+    let project = Project::new("mac");
+    let app = project.dir.join("build/Example.app/Contents/MacOS");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("example-app"), b"two").unwrap();
+    let dmg = project.dir.join("dist/example-app-macos.dmg");
+    let zip = project.dir.join("dist/example-app-macos.zip");
+    let made = Command::new("hdiutil")
+        .args(["create", "-quiet", "-fs", "HFS+", "-format", "UDZO", "-srcfolder"])
+        .arg(project.dir.join("build"))
+        .arg(&dmg)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let zipped = Command::new("ditto")
+        .args(["-c", "-k", "--keepParent"])
+        .arg(project.dir.join("build/Example.app"))
+        .arg(&zip)
+        .status()
+        .unwrap();
+    assert!(zipped.success());
+    project.ship(&["publish", "--version", "2.0.0", dmg.to_str().unwrap(), zip.to_str().unwrap()]);
+    let base = project.serve();
+
+    for asset in ["example-app-macos.dmg", "example-app-macos.zip"] {
+        let installed = project.dir.join("Example.app");
+        let _ = fs::remove_dir_all(&installed);
+        fs::create_dir_all(installed.join("Contents/MacOS")).unwrap();
+        fs::write(installed.join("Contents/MacOS/example-app"), b"one").unwrap();
+        let updater = project.updater(&base, "1.0.0", asset, &installed);
+        let staged = updater.prepare(&updater.check().unwrap().unwrap()).unwrap();
+        staged.swap().unwrap();
+        assert_eq!(fs::read(installed.join("Contents/MacOS/example-app")).unwrap(), b"two", "{asset}");
+    }
+}
+
+fn derived_keys(request: &KeyRequest) -> Result<[u8; 32], Box<dyn std::error::Error + Send + Sync>> {
+    assert_eq!(
+        (request.name, request.channel, request.version),
+        ("example-app", "testers-q7x2", "2.0.0-rc.1")
+    );
+    Ok(content_key(&decode_key(CONTENT_SECRET).unwrap(), request.name, request.build))
+}
+
+#[test]
+fn publishes_and_updates_a_private_build() {
+    let project = Project::new("private");
+    let asset = "example-app-linux-x86_64.AppImage";
+    project.publish("1.0.0", asset, b"public one");
+    let contents: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    let path = project.dir.join("dist").join(asset);
+    fs::write(&path, &contents).unwrap();
+    let out = project.ship(&[
+        "publish",
+        "--version",
+        "2.0.0-rc.1",
+        "--channel",
+        "testers-q7x2",
+        "--private",
+        path.to_str().unwrap(),
+    ]);
+    let build = out
+        .split("private build ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        project.ship(&["content-key", "2.0.0-rc.1"]).trim(),
+        project.ship(&["content-key", &build]).trim()
+    );
+
+    let mut keys = Vec::new();
+    let mut dirs = vec![project.dir.join("store")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            if entry.path().is_dir() {
+                dirs.push(entry.path());
+            } else {
+                keys.push(
+                    entry
+                        .path()
+                        .strip_prefix(project.dir.join("store"))
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    let private: Vec<_> = keys.iter().filter(|k| k.starts_with("private/")).collect();
+    assert_eq!(private.len(), 3, "{keys:?}");
+    for key in private {
+        assert!(!key.contains("2.0.0") && !key.contains("rc") && !key.contains("AppImage"), "{key}");
+    }
+    let sealed_key = keys.iter().find(|k| k.starts_with("private/") && !k.contains("manifest")).unwrap();
+    let sealed_path = project.dir.join("store").join(sealed_key);
+    let sealed = fs::read(&sealed_path).unwrap();
+    assert!(!sealed.windows(64).any(|w| w == &contents[..64]));
+
+    let base = project.serve();
+    let installed = project.dir.join("example-app.AppImage");
+    fs::write(&installed, b"public one").unwrap();
+    let testers = |provider: bool| {
+        let updater = project.updater(&base, "1.0.0", asset, &installed).channel("testers-q7x2");
+        if provider { updater.key_provider(derived_keys) } else { updater }
+    };
+
+    let update = testers(false).check().unwrap().expect("check needs no key");
+    assert_eq!(update.build(), Some(build.as_str()));
+    assert!(testers(false).prepare(&update).is_err());
+
+    let updater = testers(true);
+    let staged = updater.prepare(&update).unwrap();
+    assert_eq!(fs::read(staged.path()).unwrap(), contents);
+
+    let wrong = project
+        .updater(&base, "1.0.0", asset, &installed)
+        .channel("testers-q7x2")
+        .key_provider(|_| Ok([9; 32]));
+    let error = wrong.prepare(&update).unwrap_err().to_string();
+    assert!(error.contains("didn't decrypt"), "{error}");
+    assert!(!project.dir.join(".example-app.AppImage.new").exists());
+
+    let mut tampered = sealed.clone();
+    tampered[70_000] ^= 1;
+    fs::write(&sealed_path, &tampered).unwrap();
+    assert!(updater.prepare(&update).is_err());
+    fs::write(&sealed_path, &sealed[..sealed.len() - 100]).unwrap();
+    assert!(updater.prepare(&update).is_err());
+    fs::write(&sealed_path, &sealed[..2 * (65_536 + 16)]).unwrap();
+    assert!(updater.prepare(&update).is_err());
+    fs::write(&sealed_path, &sealed).unwrap();
+    assert_eq!(fs::read(updater.prepare(&update).unwrap().path()).unwrap(), contents);
+
+    assert!(project.updater(&base, "1.0.0", asset, &installed).check().unwrap().is_none());
+    let status = project.ship(&["status"]);
+    assert!(status.contains(&format!("testers-q7x2 2.0.0-rc.1 (private {build})")), "{status}");
+}
+
+#[test]
+fn makes_content_secrets() {
+    let project = Project::new("content-secret");
+    project.ship(&["keygen", "--content", "--out", "content.key"]);
+    let text = fs::read_to_string(project.dir.join("content.key")).unwrap();
+    assert!(decode_key(&text).is_some());
+}
