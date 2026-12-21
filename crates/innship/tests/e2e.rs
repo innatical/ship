@@ -51,7 +51,7 @@ impl Project {
             "innship {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
     }
 
     fn publish(&self, version: &str, file: &str, contents: &[u8]) {
@@ -463,9 +463,9 @@ fn refuses_replayed_pointers_and_follows_key_rotations() {
 
     let output = cli(&["resign"], &new.encode());
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("revoked 1.2.0"), "{stdout}");
-    assert!(stdout.contains("stable is on 1.1.0"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("revoked 1.2.0"), "{stderr}");
+    assert!(stderr.contains("stable is on 1.1.0"), "{stderr}");
     assert!(!cli(&["resign"], &new.encode()).status.success());
 
     assert!(updater().check().is_err());
@@ -572,7 +572,7 @@ path = "backup.key"
     assert_eq!(toml["public_key"].as_str(), Some(first.as_str()));
 
     publish("1.0.0", b"one");
-    assert!(ok(&["watch"], None).contains("ok: key epoch 0"));
+    assert!(ok(&["watch"], None).contains("✓ key epoch 0"));
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let breach = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -591,7 +591,7 @@ path = "backup.key"
     assert!(fs::read_to_string(dir.join("innship.toml")).unwrap().contains("epoch = 1"));
     let watched = ok(&["watch"], None);
     assert!(
-        watched.contains("ok: key epoch 1") && watched.contains("rotation 1 takes effect"),
+        watched.contains("✓ key epoch 1") && watched.contains("rotation 1 takes effect"),
         "{watched}"
     );
     let env = ok(&["key", "--env"], None);
@@ -633,7 +633,7 @@ path = "backup.key"
     );
     assert!(!dir.join("store/drafts/keys/2.json").exists());
     ok(&["backup", "check"], None);
-    assert!(ok(&["watch"], None).contains("ok: key epoch 2"));
+    assert!(ok(&["watch"], None).contains("✓ key epoch 2"));
     let env = ok(&["key", "--env"], None);
     assert!(!env.contains(&format!("INNSHIP_BACKUP_PUBLIC_KEY={backup}")), "{env}");
     let backup = env
@@ -667,10 +667,10 @@ path = "backup.key"
     assert!(error.contains("retired by key rotation 3"), "{error}");
 
     let output = ok(&["backup", "rotate", "--yes"], None);
-    assert!(output.contains("It replaces rotation 3"), "{output}");
+    assert!(output.contains("it replaces rotation 3"), "{output}");
     assert!(output.contains("wrote keys/4.json"), "{output}");
     let watched = ok(&["watch"], None);
-    assert!(watched.contains("ok: key epoch 4") && watched.contains("rotation 3"), "{watched}");
+    assert!(watched.contains("✓ key epoch 4") && watched.contains("rotation 3"), "{watched}");
     assert_eq!(pinned().check().unwrap().unwrap().version, "1.2.0");
 
     fs::write(dir.join("store/keys/5.json"), b"{}").unwrap();
@@ -769,7 +769,7 @@ path = "backup.key"
 
     let watched = ok(&["watch"]);
     assert!(
-        watched.contains("ok: one: key epoch 0") && watched.contains("ok: suite-two: key epoch 0"),
+        watched.contains("✓ one: key epoch 0") && watched.contains("✓ suite-two: key epoch 0"),
         "{watched}"
     );
     let (alone, output) = innship(&["--project", "one", "backup", "rotate", "--yes"]);

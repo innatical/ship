@@ -89,10 +89,10 @@ impl CredentialIssuer for Aws {
         let keys = self.keys()?;
         if keys.len() >= 2 {
             let (oldest, _) = &keys[0];
-            eprintln!(
-                "{} already has two access keys, so innship is deleting the older one, {oldest}, which this replaces.",
+            crate::ui::note(format!(
+                "{} already has two access keys, so innship is deleting the older one, {oldest}, which this replaces",
                 self.user
-            );
+            ));
             self.delete(oldest)?;
         }
         let created = self.json(&["iam", "create-access-key", "--user-name", &self.user])?;

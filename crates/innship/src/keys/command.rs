@@ -131,10 +131,10 @@ impl CredentialIssuer for Command {
 
     fn revoke_others(&self, keep: &Credentials) -> Result<Vec<String>> {
         let Some(script) = &self.revoke_credentials else {
-            eprintln!(
-                "warning: revoke_credentials isn't set in [keys.command], so storage credentials other than {} weren't revoked",
+            crate::ui::warn(format!(
+                "revoke_credentials isn't set in [keys.command], so storage credentials other than {} weren't revoked",
                 keep.access_key_id
-            );
+            ));
             return Ok(Vec::new());
         };
         let mut command = self.shell(script);

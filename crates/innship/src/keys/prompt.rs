@@ -4,6 +4,8 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use anyhow::{Context, Result, bail};
 
+use crate::ui::{self, eprint, eprintln};
+
 /// Whether someone can answer questions.
 pub fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
@@ -17,7 +19,7 @@ pub fn confirm(question: &str, yes: bool) -> Result<bool> {
     if !interactive() {
         bail!("{question} Pass --yes to answer yes without being asked.");
     }
-    eprint!("{question} [y/N] ");
+    eprint!("{} {} ", ui::bold(question), ui::dim("[y/N]"));
     Ok(read_line()?.trim().eq_ignore_ascii_case("y"))
 }
 
@@ -28,14 +30,14 @@ pub fn ask(question: &str, default: Option<&str>) -> Result<String> {
     }
     loop {
         match default {
-            Some(default) if !default.is_empty() => eprint!("{question} [{default}] "),
-            _ => eprint!("{question} "),
+            Some(default) if !default.is_empty() => eprint!("{} {} ", ui::bold(question), ui::dim(format!("[{default}]"))),
+            _ => eprint!("{} ", ui::bold(question)),
         }
         let answer = read_line()?.trim().to_owned();
         match (answer.is_empty(), default) {
             (false, _) => return Ok(answer),
             (true, Some(default)) => return Ok(default.to_owned()),
-            (true, None) => eprintln!("This one needs an answer."),
+            (true, None) => eprintln!("{}", ui::yellow("This one needs an answer.")),
         }
     }
 }
@@ -46,12 +48,12 @@ pub fn choose(question: &str, options: &[(&str, &str)]) -> Result<String> {
         let values: Vec<&str> = options.iter().map(|(value, _)| *value).collect();
         bail!("{question} Choose one of {} in innship.toml or with a flag.", values.join(", "));
     }
-    eprintln!("{question}");
+    eprintln!("{}", ui::bold(question));
     for (number, (value, meaning)) in options.iter().enumerate() {
-        eprintln!("  {}. {value}: {meaning}", number + 1);
+        eprintln!("  {} {} {}", ui::em(format!("{}.", number + 1)), ui::bold(value), ui::dim(meaning));
     }
     loop {
-        eprint!("Choose 1-{} [1] ", options.len());
+        eprint!("{} {} ", ui::bold(format!("Choose 1-{}", options.len())), ui::dim("[1]"));
         let answer = read_line()?.trim().to_owned();
         if answer.is_empty() {
             return Ok(options[0].0.to_owned());
@@ -63,7 +65,7 @@ pub fn choose(question: &str, options: &[(&str, &str)]) -> Result<String> {
             .or_else(|| options.iter().find(|(value, _)| value.eq_ignore_ascii_case(&answer)));
         match picked {
             Some((value, _)) => return Ok((*value).to_owned()),
-            None => eprintln!("Pick a number from the list."),
+            None => eprintln!("{}", ui::yellow("Pick a number from the list.")),
         }
     }
 }
@@ -74,7 +76,7 @@ pub fn wait(instructions: &str) -> Result<()> {
         bail!("{instructions}\ninnship can't wait for this without a terminal.");
     }
     eprintln!("{instructions}");
-    eprint!("Press Enter once it's done. ");
+    eprint!("{} ", ui::dim("Press Enter once it's done."));
     read_line()?;
     Ok(())
 }
@@ -92,8 +94,8 @@ pub fn show_secret(instructions: &str, secret: &str) -> Result<()> {
     if !interactive() {
         bail!("{instructions}\ninnship won't print a secret without a terminal.");
     }
-    eprintln!("{instructions}\n\n    {secret}\n");
-    eprint!("Press Enter once it's stored. ");
+    eprintln!("{instructions}\n\n    {}\n", ui::bold(secret));
+    eprint!("{} ", ui::dim("Press Enter once it's stored."));
     read_line()?;
     eprint!("\x1b[4A\x1b[J");
     Ok(())

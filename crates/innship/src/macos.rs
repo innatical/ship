@@ -133,7 +133,7 @@ pub fn keychain() -> Result<()> {
     export(KEYCHAIN, &keychain.to_string_lossy())?;
     export(IDENTITY, &identity)?;
     println!("{identity}");
-    eprintln!("imported into {}", keychain.display());
+    crate::ui::done(format!("imported into {}", crate::ui::em(keychain.display())));
     Ok(())
 }
 
@@ -160,7 +160,7 @@ pub fn sign(path: &Path, identity: Option<&str>, entitlements: Option<&Path>) ->
     }
     output(codesign.arg(path))?;
     output(Command::new("codesign").args(["--verify", "--strict", "--verbose=2"]).arg(path))?;
-    eprintln!("signed {} as {identity}", path.display());
+    crate::ui::done(format!("signed {} as {identity}", crate::ui::em(path.display())));
     Ok(())
 }
 
@@ -191,7 +191,10 @@ pub fn notarize(path: &Path, staple: bool) -> Result<()> {
         } else {
             path.to_owned()
         };
-        eprintln!("submitting {} for notarization", path.display());
+        let spinner = crate::ui::Spinner::start(format!(
+            "notarizing {}; Apple usually takes a few minutes",
+            crate::ui::em(path.display())
+        ));
         let result = Command::new("xcrun")
             .args(["notarytool", "submit"])
             .arg(&upload)
@@ -207,6 +210,7 @@ pub fn notarize(path: &Path, staple: bool) -> Result<()> {
                 stdout.trim()
             )
         })?;
+        drop(spinner);
         let status = submission.status.unwrap_or_default();
         if status != "Accepted" {
             if let Some(id) = &submission.id
@@ -216,7 +220,7 @@ pub fn notarize(path: &Path, staple: bool) -> Result<()> {
             }
             bail!("notarization finished as {status:?}: {}", submission.message.unwrap_or_default());
         }
-        eprintln!("notarized as {}", submission.id.unwrap_or_default());
+        crate::ui::done(format!("notarized as {}", submission.id.unwrap_or_default()));
         Ok(())
     })();
     for path in cleanup {
@@ -227,7 +231,7 @@ pub fn notarize(path: &Path, staple: bool) -> Result<()> {
         return Ok(());
     }
     if extension == "zip" {
-        eprintln!("zip archives can't be stapled, so Gatekeeper checks the app inside online");
+        crate::ui::note("zip archives can't be stapled, so Gatekeeper checks the app inside online");
         return Ok(());
     }
     output(Command::new("xcrun").args(["stapler", "staple"]).arg(path))?;
@@ -238,7 +242,7 @@ pub fn notarize(path: &Path, staple: bool) -> Result<()> {
         _ => &["--type", "execute"],
     };
     output(Command::new("spctl").arg("--assess").args(assess).arg("-v").arg(path))?;
-    eprintln!("stapled {}", path.display());
+    crate::ui::done(format!("stapled {}", crate::ui::em(path.display())));
     Ok(())
 }
 

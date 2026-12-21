@@ -73,7 +73,7 @@ impl SecretStore for Gitlab {
         });
         let path = format!("/variables/{}?filter%5Benvironment_scope%5D={}", encode(name), encode(self.scope()));
         let result = match self.api("PUT", &path, Some(&body)) {
-            Err(error) if format!("{error:#}").contains("404") => {
+            Err(error) if format!("{error:#}").contains("HTTP 404") => {
                 body["key"] = name.into();
                 body["protected"] = false.into();
                 self.api("POST", "/variables", Some(&body))
@@ -107,14 +107,14 @@ impl Trigger for Gitlab {
             bail!("GitLab didn't say which pipeline it started in {}", self.project);
         };
         let web_url = pipeline["web_url"].as_str().unwrap_or_default().to_owned();
-        eprintln!("started the {task} pipeline {web_url}");
+        crate::ui::step(format!("started the {task} pipeline {}", crate::ui::em(&web_url)));
         let deadline = Instant::now() + GIVE_UP_AFTER;
         let mut last = String::new();
         loop {
             let pipeline = self.api("GET", &format!("/pipelines/{id}"), None)?;
             let status = pipeline["status"].as_str().unwrap_or_default();
             if status != last {
-                eprintln!("pipeline {id}: {status}");
+                crate::ui::step(format!("pipeline {id}: {status}"));
                 last = status.to_owned();
             }
             match status {

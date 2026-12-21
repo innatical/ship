@@ -15,7 +15,10 @@ use innship_core::{
     valid_file_name, valid_key,
 };
 
-use crate::storage::{Body, IMMUTABLE, POINTER, Storage, content_type};
+use crate::{
+    storage::{Body, IMMUTABLE, POINTER, Storage, content_type},
+    ui,
+};
 
 /// Channels that moved, and the release each moved to.
 type Moved = Vec<(String, Version)>;
@@ -642,7 +645,7 @@ impl Releases<'_> {
         };
         let (key, json, signature) = match existing {
             Some(existing) if same(&existing) => {
-                eprintln!("{version} is already published with these files");
+                ui::note(format!("{} is already published with these files", ui::em(&version)));
                 let key = existing.manifest_key().map_err(anyhow::Error::msg)?;
                 let json = self.storage.get(&key)?.context("the manifest vanished")?;
                 let signature = self.storage.get(&format!("{key}{SIG}"))?.context("the signature vanished")?;
@@ -655,9 +658,10 @@ impl Releases<'_> {
                     Some(content_secret) => self.upload_private(&mut manifest, &paths, &content_secret)?,
                     None => {
                         for (name, path) in &paths {
-                            eprintln!("uploading {name}");
-                            self.storage
-                                .put(&file_key(&version, name), Body::File(path), content_type(name), IMMUTABLE)?;
+                            ui::spin(format!("uploading {name}"), format!("uploaded {name}"), || {
+                                self.storage
+                                    .put(&file_key(&version, name), Body::File(path), content_type(name), IMMUTABLE)
+                            })?;
                         }
                     }
                 }
@@ -692,9 +696,10 @@ impl Releases<'_> {
                 io::copy(&mut File::open(path)?, &mut encryptor)?;
                 let (sha256, size, _) = encryptor.finish()?.finish();
                 let stored = format!("{}/{id}", private_dir(&build));
-                eprintln!("uploading {name} encrypted");
-                self.storage
-                    .put(&stored, Body::File(&sealed), "application/octet-stream", IMMUTABLE)?;
+                ui::spin(format!("uploading {name} encrypted"), format!("uploaded {name} encrypted"), || {
+                    self.storage
+                        .put(&stored, Body::File(&sealed), "application/octet-stream", IMMUTABLE)
+                })?;
                 let file = manifest.files.get_mut(name).expect("every path has an entry");
                 file.encrypted = Some(Encrypted {
                     scheme: content::SCHEME.into(),
@@ -1094,33 +1099,39 @@ impl Releases<'_> {
             Some(build) => format!("{version} (private {build})"),
             None => version.to_owned(),
         };
-        let mut out = String::from("channels\n");
+        let mut out = format!("{}\n", ui::bold("channels"));
         if channels.is_empty() {
-            out.push_str("  (none)\n");
+            out.push_str(&format!("  {}\n", ui::dim("(none)")));
         }
         for (channel, pointer) in channels {
-            out.push_str(&format!("  {channel:<12} {}\n", describe(&pointer.version, &pointer.build)));
+            out.push_str(&format!(
+                "  {} {}\n",
+                ui::em(format!("{channel:<12}")),
+                describe(&pointer.version, &pointer.build)
+            ));
         }
         if let Some(below) = &revoked.below {
-            out.push_str(&format!("everything below {below} is revoked\n"));
+            out.push_str(&format!("{}\n", ui::red(format!("everything below {below} is revoked"))));
         }
-        out.push_str("versions\n");
+        out.push_str(&format!("{}\n", ui::bold("versions")));
         let entries = self.entries()?;
         if entries.is_empty() {
-            out.push_str("  (none)\n");
+            out.push_str(&format!("  {}\n", ui::dim("(none)")));
         }
         for entry in entries.iter().rev() {
-            let mut tags: Vec<&str> = channels
+            let mut tags: Vec<String> = channels
                 .iter()
                 .filter(|(_, p)| Version::parse(&p.version).as_ref() == Some(&entry.version) && p.build == entry.build)
-                .map(|(c, _)| c.as_str())
+                .map(|(c, _)| ui::em(c).to_string())
                 .collect();
             if revoked.contains(&entry.version) {
-                tags.push("revoked");
+                tags.push(ui::red("revoked").to_string());
             }
-            let line = format!("  {:<24} {}", describe(&entry.version.to_string(), &entry.build), tags.join(", "));
-            out.push_str(line.trim_end());
-            out.push('\n');
+            let version = describe(&entry.version.to_string(), &entry.build);
+            match tags.is_empty() {
+                true => out.push_str(&format!("  {version}\n")),
+                false => out.push_str(&format!("  {version:<24} {}\n", tags.join(", "))),
+            }
         }
         Ok(out)
     }
@@ -1144,6 +1155,10 @@ fn hash(path: &Path) -> Result<FileEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain(text: String) -> String {
+        anstream::adapter::strip_str(&text).to_string()
+    }
 
     struct Fixture {
         dir: PathBuf,
@@ -1258,7 +1273,7 @@ mod tests {
         assert!(releases.revoke("1.0.0", &f.secret).is_err());
         assert!(releases.revoke("3.0.0", &f.secret).is_err());
 
-        let status = releases.status().unwrap();
+        let status = plain(releases.status().unwrap());
         assert!(status.contains("1.1.0                    revoked"), "{status}");
         assert!(status.contains("1.0.0                    beta, stable"), "{status}");
 
@@ -1342,7 +1357,7 @@ mod tests {
         assert_eq!(moved, [("lts".to_owned(), Version::parse("1.1.0").unwrap())]);
         assert_eq!(f.index().revoked_below.as_deref(), Some("1.1.0"));
         assert!(f.publish("1.0.5", Some("lts")).is_err());
-        assert!(releases.status().unwrap().contains("everything below 1.1.0 is revoked"));
+        assert!(plain(releases.status().unwrap()).contains("everything below 1.1.0 is revoked"));
     }
 
     #[test]
@@ -1415,7 +1430,7 @@ mod tests {
             ..f.releases()
         };
         assert_eq!(rotated.channels().unwrap()[STABLE].version, "1.0.0");
-        assert!(rotated.status().unwrap().contains("1.1.0                    revoked"));
+        assert!(plain(rotated.status().unwrap()).contains("1.1.0                    revoked"));
         let index = rotated.read_index().unwrap().unwrap();
         assert_eq!(index.releases.len(), 1);
         assert_eq!(index.revoked, ["1.1.0"]);
@@ -1483,7 +1498,7 @@ mod tests {
         };
         assert!(releases.publish(&no_secret, &f.secret).is_err());
 
-        let status = releases.status().unwrap();
+        let status = plain(releases.status().unwrap());
         assert!(status.contains(&format!("1.1.0-rc.1 (private {build})")), "{status}");
 
         f.publish("1.1.0", Some(STABLE)).unwrap();

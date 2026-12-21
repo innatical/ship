@@ -5,6 +5,7 @@ mod macos;
 mod manage;
 mod release;
 mod storage;
+mod ui;
 
 use std::{
     fs,
@@ -14,7 +15,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{
+    Parser, Subcommand,
+    builder::{Styles, styling::AnsiColor},
+};
 use innship_core::{INDEX, MANIFEST, PublicKey, SIG, SecretKey};
 
 use crate::{
@@ -23,9 +27,18 @@ use crate::{
     storage::Storage,
 };
 
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().bold())
+    .usage(AnsiColor::Green.on_default().bold())
+    .literal(AnsiColor::Cyan.on_default().bold())
+    .placeholder(AnsiColor::Cyan.on_default())
+    .error(AnsiColor::Red.on_default().bold())
+    .valid(AnsiColor::Cyan.on_default().bold())
+    .invalid(AnsiColor::Yellow.on_default().bold());
+
 /// Sign, publish, promote and revoke releases of self-updating apps, and sign and notarize them for macOS.
 #[derive(Parser)]
-#[command(name = "innship", version)]
+#[command(name = "innship", version, styles = STYLES)]
 struct Cli {
     /// The project's config. Defaults to innship.toml in the current directory.
     #[arg(long, global = true, env = "INNSHIP_CONFIG")]
@@ -184,10 +197,11 @@ enum Macos {
 }
 
 fn main() -> ExitCode {
+    ui::init();
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("innship: {error:#}");
+            ui::error(&error);
             ExitCode::FAILURE
         }
     }
@@ -318,7 +332,7 @@ fn run(cli: Cli) -> Result<()> {
             for file in files {
                 let data = fs::read(file).with_context(|| format!("couldn't read {}", file.display()))?;
                 fs::write(signature_path(file), key.sign(&context, &data))?;
-                eprintln!("signed {}", file.display());
+                ui::done(format!("signed {}", ui::em(file.display())));
             }
             Ok(())
         }
@@ -338,7 +352,7 @@ fn run(cli: Cli) -> Result<()> {
             if !public.verify(&context, &data, &sig) {
                 bail!("{} isn't signed with that key and context", file.display());
             }
-            eprintln!("{} is signed", file.display());
+            ui::done(format!("{} is signed", ui::em(file.display())));
             Ok(())
         }
         Commands::Publish {
@@ -395,11 +409,19 @@ fn run(cli: Cli) -> Result<()> {
             }
             releases.finish(&published, &secret)?;
             match &published.build {
-                Some(build) => println!(
-                    "published {} {} as private build {build} on {}",
-                    releases.name, published.version, published.channel
-                ),
-                None => println!("published {} {} on {}", releases.name, published.version, published.channel),
+                Some(build) => ui::done(format!(
+                    "published {} {} as private build {} on {}",
+                    releases.name,
+                    ui::em(&published.version),
+                    ui::em(build),
+                    ui::em(&published.channel)
+                )),
+                None => ui::done(format!(
+                    "published {} {} on {}",
+                    releases.name,
+                    ui::em(&published.version),
+                    ui::em(&published.channel)
+                )),
             }
             if let Some(url) = &project.config.url {
                 println!("{}/{}", url.trim_end_matches('/'), innship_core::channel_key(&published.channel));
@@ -409,7 +431,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Promote { version, to, force } => {
             let project = Project::open(&cli, config)?;
             let version = project.releases().promote(version, to, *force, &project.signing_key()?)?;
-            println!("{to} is on {version}");
+            ui::done(format!("{} is on {}", ui::em(to), ui::em(version)));
             Ok(())
         }
         Commands::Revoke { version, below } => {
@@ -418,18 +440,18 @@ fn run(cli: Cli) -> Result<()> {
             let moved = match (version, below) {
                 (_, Some(below)) => {
                     let moved = project.releases().revoke_below(below, &secret)?;
-                    println!("revoked everything below {below}");
+                    ui::done(format!("revoked everything below {}", ui::em(below)));
                     moved
                 }
                 (Some(version), None) => {
                     let moved = project.releases().revoke(version, &secret)?;
-                    println!("revoked {version}");
+                    ui::done(format!("revoked {}", ui::em(version)));
                     moved
                 }
                 (None, None) => bail!("name a version or pass --below"),
             };
             for (channel, to) in moved {
-                println!("{channel} is on {to}");
+                ui::done(format!("{} is on {}", ui::em(channel), ui::em(to)));
             }
             Ok(())
         }
@@ -439,12 +461,8 @@ fn run(cli: Cli) -> Result<()> {
             for member in scope.members {
                 let project = Project::open(&cli, member)?;
                 let count = project.releases().refresh(&project.signing_key()?)?;
-                let label = if group {
-                    format!("{}: ", project.config.name()?)
-                } else {
-                    String::new()
-                };
-                println!("{label}re-signed {count} channel pointers and the index");
+                let label = if group { ui::label(project.config.name()?) } else { String::new() };
+                ui::done(format!("{label}re-signed {count} channel pointers and the index"));
             }
             Ok(())
         }
@@ -459,11 +477,7 @@ fn run(cli: Cli) -> Result<()> {
             let group = scope.is_group();
             for member in scope.members {
                 let project = Project::open(&cli, member)?;
-                let label = if group {
-                    format!("{}: ", project.config.name()?)
-                } else {
-                    String::new()
-                };
+                let label = if group { ui::label(project.config.name()?) } else { String::new() };
                 let rotation = project
                     .rotations
                     .as_ref()
@@ -475,7 +489,7 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 };
                 if group && project.resigned()? {
-                    println!("{label}already re-signed for key epoch {}", rotation.epoch);
+                    ui::done(format!("{label}already re-signed for key epoch {}", rotation.epoch));
                     continue;
                 }
                 let secret = project.signing_key()?;
@@ -484,15 +498,21 @@ fn run(cli: Cli) -> Result<()> {
                     ..project.releases()
                 };
                 let resigned = releases.resign(rotation, &secret)?;
-                println!("{label}re-signed {} releases for key epoch {}", resigned.releases, rotation.epoch);
+                ui::done(format!(
+                    "{label}re-signed {} releases for key epoch {}",
+                    resigned.releases, rotation.epoch
+                ));
                 for version in &resigned.revoked {
-                    println!("{label}revoked {version}, which the rotation dropped");
+                    ui::done(format!("{label}revoked {}, which the rotation dropped", ui::em(version)));
                 }
                 for (channel, to) in &resigned.moved {
-                    println!("{label}{channel} is on {to}");
+                    ui::done(format!("{label}{} is on {}", ui::em(channel), ui::em(to)));
                 }
                 for channel in &resigned.stranded {
-                    println!("{label}{channel} has no release the rotation kept, so it gets no updates until you publish to it");
+                    ui::warn(format!(
+                        "{label}{} has no release the rotation kept, so it gets no updates until you publish to it",
+                        ui::em(channel)
+                    ));
                 }
             }
             Ok(())
@@ -511,12 +531,12 @@ fn run(cli: Cli) -> Result<()> {
                     continue;
                 }
                 let rotation = project.releases().cosign(rotations, &project.config.signing_key(None)?)?;
-                println!(
+                ui::done(format!(
                     "co-signed rotation {} of {} to the key {}",
                     rotation.epoch,
                     rotation.name,
-                    manage::fingerprint(&PublicKey::parse(&rotation.key)?)
-                );
+                    ui::em(manage::fingerprint(&PublicKey::parse(&rotation.key)?))
+                ));
                 cosigned += 1;
             }
             if cosigned == 0 {
@@ -530,18 +550,20 @@ fn run(cli: Cli) -> Result<()> {
             for member in scope.members {
                 let project = Project::open(&cli, member)?;
                 if group {
-                    println!("{}", project.config.name()?);
+                    ui::println!("{}", ui::bold(project.config.name()?));
                 }
-                print!("{}", project.releases().status()?);
+                ui::print!("{}", project.releases().status()?);
                 if let Some(rotations) = &project.rotations {
-                    println!(
-                        "signing key epoch {}: {}",
+                    ui::println!(
+                        "{} epoch {}, {}",
+                        ui::bold("signing key"),
                         rotations.trusted.epoch,
-                        manage::fingerprint(&rotations.trusted.key)
+                        ui::em(manage::fingerprint(&rotations.trusted.key))
                     );
                     if let Some(pending) = &rotations.pending {
-                        println!(
-                            "rotation {} to {} takes effect {}; until then clients trust no signing key",
+                        ui::println!(
+                            "{} rotation {} to {} takes effect {}; until then clients trust no signing key",
+                            ui::yellow("!"),
                             pending.epoch,
                             manage::fingerprint(&project.public),
                             manage::describe_time(rotations.takes_effect().unwrap_or_default())
@@ -592,11 +614,11 @@ fn keygen(out: Option<&Path>, public: Option<&Path>, content: bool) -> Result<()
     getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     if content {
         write_private(out, &innship_core::content::encode_key(&seed))?;
-        eprintln!(
-            "wrote the content secret to {}; give it to {} in CI and to your key server, and keep it out of version control",
-            out.display(),
-            config::CONTENT_SECRET
-        );
+        ui::done(format!("wrote the content secret to {}", ui::em(out.display())));
+        ui::next(format!(
+            "give it to CI as {} and to your key server, and keep it out of version control",
+            ui::em(config::CONTENT_SECRET)
+        ));
         return Ok(());
     }
     let key = SecretKey::from_seed(seed);
@@ -605,7 +627,8 @@ fn keygen(out: Option<&Path>, public: Option<&Path>, content: bool) -> Result<()
     if let Some(public) = public {
         fs::write(public, format!("{encoded}\n"))?;
     }
-    eprintln!("wrote the secret key to {}; keep it out of version control", out.display());
+    ui::done(format!("wrote the secret key to {}", ui::em(out.display())));
+    ui::note("keep it out of version control");
     println!("{encoded}");
     Ok(())
 }

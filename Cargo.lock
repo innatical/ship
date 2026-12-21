@@ -1052,6 +1052,8 @@ dependencies = [
 name = "innship"
 version = "0.2.0"
 dependencies = [
+ "anstream",
+ "anstyle",
  "anyhow",
  "apple-native-keyring-store",
  "argon2",

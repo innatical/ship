@@ -28,6 +28,10 @@ pub fn release(tag: &str, title: &str, prerelease: bool, files: &[PathBuf]) -> R
         }
         gh(&args, files)?;
     }
-    eprintln!("attached {} files to the GitHub release {tag}", files.len());
+    crate::ui::done(format!(
+        "attached {} files to the GitHub release {}",
+        files.len(),
+        crate::ui::em(tag)
+    ));
     Ok(())
 }

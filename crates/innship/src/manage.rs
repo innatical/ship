@@ -15,6 +15,7 @@ use crate::{
     keys::{self, BackupHolder, Keys, Task, Trigger, prompt, sheet},
     release::{self, Rotations},
     storage,
+    ui::{self, eprint, eprintln},
 };
 
 /// The projects a key command acts on, and the innship.toml that says where their keys go. A file with `[projects]`
@@ -90,7 +91,7 @@ impl Scope {
     /// Starts a message about one project, naming it when there are several.
     fn label(&self, member: &Config) -> String {
         match self.is_group() {
-            true => format!("{}: ", member.name.as_deref().unwrap_or_default()),
+            true => ui::label(member.name.as_deref().unwrap_or_default()),
             false => String::new(),
         }
     }
@@ -272,7 +273,7 @@ pub fn init(cli: &Cli, args: &InitArgs) -> Result<()> {
             None,
         )
     })?;
-    document["name"] = value(&name);
+    set_missing(&mut document, "name", value(&name));
     if existing.projects.is_empty() {
         let storage = pick(cli.storage.as_deref(), existing.storage.as_deref(), || {
             prompt::ask("Where are releases stored, as s3://bucket/prefix or file:///dir?", None)
@@ -285,10 +286,10 @@ pub fn init(cli: &Cli, args: &InitArgs) -> Result<()> {
             url => Some(url),
         };
         let context = existing.context.clone().unwrap_or_else(|| format!("{name}/v1\n"));
-        document["context"] = value(&context);
-        document["storage"] = value(&storage);
+        set_missing(&mut document, "context", one_line(&context)?);
+        set_missing(&mut document, "storage", value(&storage));
         if let Some(url) = &url {
-            document["url"] = value(url);
+            set_missing(&mut document, "url", value(url));
         }
     }
 
@@ -361,69 +362,72 @@ pub fn init(cli: &Cli, args: &InitArgs) -> Result<()> {
     let issuer = keys.credential_issuer(&project)?;
     let locks = locks(&scope)?;
 
-    eprintln!("Setting up {name}:");
+    ui::heading(format!("Setting up {name}"));
     if group {
         let names: Vec<&str> = scope.members.iter().filter_map(|m| m.name.as_deref()).collect();
-        eprintln!("  one signing key and one backup key for {}", names.join(", "));
+        ui::bullet(format!("one signing key and one backup key for {}", names.join(", ")));
     }
-    eprintln!("  the backup key goes in {}", holder.describe());
-    eprintln!("  the signing key goes in {}", secrets.describe());
+    ui::bullet(format!("the backup key goes in {}", holder.describe()));
+    ui::bullet(format!("the signing key goes in {}", secrets.describe()));
     if let Some(issuer) = &issuer {
-        eprintln!(
-            "  new storage credentials come from {}, and go in the same place",
+        ui::bullet(format!(
+            "new storage credentials come from {}, and go in the same place",
             issuer.describe()
-        );
+        ));
     }
     for (_, lock) in &locks {
-        eprintln!("  rotations are protected by {}", lock.describe());
+        ui::bullet(format!("rotations are protected by {}", lock.describe()));
     }
+    eprintln!();
     if !prompt::confirm("Go ahead?", args.yes)? {
         bail!("nothing was changed");
     }
 
     let backup = SecretKey::from_seed(random_seed()?);
     holder.store(&backup)?;
-    eprintln!("stored the backup key in {}", holder.describe());
+    ui::done(format!("stored the backup key in {}", holder.describe()));
     write_down(&backup, holder.as_ref())?;
 
     let signing = SecretKey::from_seed(random_seed()?);
     secrets.set(keys::SIGNING_KEY, &signing.encode())?;
-    eprintln!("stored the signing key in {}", secrets.describe());
+    ui::done(format!("stored the signing key in {}", secrets.describe()));
 
     if let Some(issuer) = &issuer {
         let credentials = issuer.issue(&format!("{}epoch 0", project.credential_prefix()))?;
         secrets.set(keys::ACCESS_KEY_ID, &credentials.access_key_id)?;
         secrets.set(keys::SECRET_ACCESS_KEY, &credentials.secret_access_key)?;
-        eprintln!("made storage credentials {} and stored them for CI", credentials.access_key_id);
+        ui::done(format!(
+            "made storage credentials {} and stored them for CI",
+            ui::em(&credentials.access_key_id)
+        ));
     }
     for (_, lock) in &locks {
         lock.ensure()?;
-        eprintln!("protected rotations with {}", lock.describe());
+        ui::done(format!("protected rotations with {}", lock.describe()));
     }
 
     set_key(&mut document, &scope.config.dir, "public_key", &signing.public().encode());
     set_key(&mut document, &scope.config.dir, "backup_key", &backup.public().encode());
     std::fs::write(&path, document.to_string()).with_context(|| format!("couldn't write {}", path.display()))?;
-    println!("wrote {}", path.display());
+    ui::done(format!("wrote {}", ui::em(path.display())));
     for (file, contents) in workflows(&scope.config, &project)? {
         if file.exists() {
-            eprintln!("left {} as it was", file.display());
+            ui::note(format!("left {} as it was", ui::em(file.display())));
             continue;
         }
         std::fs::create_dir_all(file.parent().expect("workflows have a directory"))?;
         std::fs::write(&file, contents)?;
-        println!("wrote {}", file.display());
+        ui::done(format!("wrote {}", ui::em(file.display())));
     }
     if keys.trigger.as_deref() == Some("gitlab") {
-        println!(
-            "\nAdd this job to .gitlab-ci.yml so innship can start it:\n\n{}",
-            gitlab_job(&scope.config)
-        );
+        ui::heading("Add this job to .gitlab-ci.yml so innship can start it:");
+        eprintln!("\n{}", gitlab_job(&scope.config));
     }
-    println!(
-        "\nCommit innship.toml{}. Your app pins the keys `innship key --env` prints.",
-        workflow_note(keys)
-    );
+    ui::next(format!(
+        "commit innship.toml{}. Your app pins the keys {} prints.",
+        workflow_note(keys),
+        ui::em("innship key --env")
+    ));
     Ok(())
 }
 
@@ -440,6 +444,18 @@ fn ensure_unpublished(cli: &Cli, member: &Config) -> Result<()> {
 }
 
 /// Sets a public key field, writing the key into the file the field names when it names one.
+/// A string value that stays on one line, with `\n` escaped, where toml_edit would write a multi-line string.
+fn one_line(text: &str) -> Result<Item> {
+    let value: toml_edit::Value = serde_json::to_string(text)?.parse()?;
+    Ok(Item::Value(value.decorated(" ", "")))
+}
+
+fn set_missing(document: &mut DocumentMut, field: &str, item: Item) {
+    if document.get(field).is_none() {
+        document[field] = item;
+    }
+}
+
 fn set_key(document: &mut DocumentMut, dir: &Path, field: &str, key: &str) {
     if let Some(path) = document.get(field).and_then(Item::as_str)
         && PublicKey::parse(path.trim()).is_err()
@@ -549,52 +565,53 @@ fn run_rotation(cli: &Cli, config: Config, options: Rotation) -> Result<()> {
         let plan = project.releases().plan_rotation(&to, rotations.next, &known, options.since)?;
         let label = scope.label(&project.config);
         let rotation = &plan.rotation;
-        eprintln!(
-            "{label}Rotation {} moves {} from key epoch {} to the new key {}.",
+        ui::heading(format!(
+            "{label}Rotation {} moves {} from key epoch {} to the new key {}",
             rotation.epoch,
             rotation.name,
             project.epoch,
-            fingerprint(&to)
-        );
-        eprintln!("{label}It keeps {} releases:", rotation.releases.len());
+            ui::em(fingerprint(&to))
+        ));
+        eprintln!("It keeps {} releases:", rotation.releases.len());
         for key in rotation.releases.keys() {
-            eprintln!("  {}", release_name(key));
+            ui::bullet(ui::em(release_name(key)));
         }
         if !plan.dropped.is_empty() {
-            eprintln!("{label}It drops {}, and resign revokes them:", plan.dropped.len());
+            eprintln!("It drops {}, and resign revokes them:", plan.dropped.len());
             for (key, why) in &plan.dropped {
-                eprintln!("  {}, which {why}", release_name(key));
+                ui::bullet(format!("{}, which {why}", ui::yellow(release_name(key))));
             }
         }
         describe_pending(rotations);
         planned.push(plan.rotation);
     }
-    eprintln!("Then:");
+    ui::heading("Then");
     if !options.backup_only {
-        eprintln!(
-            "  CI co-signs the rotation with the current signing key, {}",
+        ui::bullet(format!(
+            "CI co-signs the rotation with the current signing key, {}",
             describe_trigger(trigger.as_deref())
-        );
+        ));
     }
     match &new {
-        Some(_) => eprintln!("  the new signing key goes in {}", secrets.describe()),
-        None => eprintln!("  you store the new signing key for CI yourself"),
+        Some(_) => ui::bullet(format!("the new signing key goes in {}", secrets.describe())),
+        None => ui::bullet("you store the new signing key for CI yourself"),
     }
     if let Some(issuer) = &issuer {
-        eprintln!(
-            "  CI gets new storage credentials from {}, and the old ones are revoked",
+        ui::bullet(format!(
+            "CI gets new storage credentials from {}, and the old ones are revoked",
             issuer.describe()
-        );
+        ));
     }
     if options.breach {
         for (_, lock) in &locks {
-            eprintln!("  rotations are protected by {}", lock.describe());
+            ui::bullet(format!("rotations are protected by {}", lock.describe()));
         }
     }
     match (&trigger, options.resign) {
-        (Some(trigger), true) => eprintln!("  innship resign runs through {}", trigger.describe()),
-        _ => eprintln!("  you run innship resign in CI"),
+        (Some(trigger), true) => ui::bullet(format!("innship resign runs through {}", trigger.describe())),
+        _ => ui::bullet("you run innship resign in CI"),
     }
+    eprintln!();
     let wait = projects
         .iter()
         .filter_map(|p| p.rotations.as_ref())
@@ -602,15 +619,15 @@ fn run_rotation(cli: &Cli, config: Config, options: Rotation) -> Result<()> {
         .max()
         .unwrap_or_default();
     if options.backup_only {
-        eprintln!(
-            "Only the backup key signs it, so clients stop trusting the old key as soon as it's written, and trust the \
+        ui::warn(format!(
+            "only the backup key signs it, so clients stop trusting the old key as soon as it's written, and trust the \
              new one {} later. Until then they get no updates.",
             describe_wait(wait)
-        );
+        ));
     } else {
         eprintln!("Clients move to the new key as soon as the rotation is written.");
     }
-    eprintln!("A rotation can't be changed or removed.");
+    eprintln!("{}", ui::bold("A rotation can't be changed or removed."));
     if !prompt::confirm("Go ahead?", options.yes)? {
         bail!("nothing was changed");
     }
@@ -625,7 +642,7 @@ fn run_rotation(cli: &Cli, config: Config, options: Rotation) -> Result<()> {
     };
     if let Some(new) = &new {
         secrets.set(keys::SIGNING_KEY, &new.encode())?;
-        eprintln!("stored the new signing key in {}", secrets.describe());
+        ui::done(format!("stored the new signing key in {}", secrets.describe()));
     }
     for ((project, rotation), cosignature) in pairs.iter().zip(&cosignatures) {
         write_rotation(project, rotation, &backup, cosignature.as_deref())?;
@@ -636,53 +653,63 @@ fn run_rotation(cli: &Cli, config: Config, options: Rotation) -> Result<()> {
         let credentials = issuer.issue(&format!("{}epoch {epoch}", provider.credential_prefix()))?;
         secrets.set(keys::ACCESS_KEY_ID, &credentials.access_key_id)?;
         secrets.set(keys::SECRET_ACCESS_KEY, &credentials.secret_access_key)?;
-        println!("made storage credentials {} and stored them for CI", credentials.access_key_id);
+        ui::done(format!(
+            "made storage credentials {} and stored them for CI",
+            ui::em(&credentials.access_key_id)
+        ));
         for revoked in issuer.revoke_others(&credentials)? {
-            println!("revoked the storage credentials {revoked}");
+            ui::done(format!("revoked the storage credentials {}", ui::em(revoked)));
         }
     }
     for (_, lock) in &locks {
         if options.breach {
             lock.ensure()?;
-            println!("rotations are protected by {}", lock.describe());
+            ui::done(format!("rotations are protected by {}", lock.describe()));
         } else if !lock.check()? {
-            eprintln!(
-                "warning: rotations aren't protected yet; run innship breach, or set up {}",
+            ui::warn(format!(
+                "rotations aren't protected yet; run innship breach, or set up {}",
                 lock.describe()
-            );
+            ));
         }
     }
     match (&trigger, options.resign) {
         (Some(trigger), true) => {
-            eprintln!("starting innship resign through {}", trigger.describe());
+            ui::step(format!("starting {} through {}", ui::em("innship resign"), trigger.describe()));
             trigger
                 .run(Task::Resign)
                 .context("the rotation is written, but innship resign didn't finish in CI; run it there once it can")?;
-            println!("CI re-signed the releases with the new key");
+            ui::done("CI re-signed the releases with the new key");
         }
-        _ => println!("run innship resign in CI with the new signing key; until then, clients get no updates"),
+        _ => ui::warn(format!(
+            "run {} in CI with the new signing key; until then, clients get no updates",
+            ui::em("innship resign")
+        )),
     }
     if options.backup_only {
-        println!(
-            "Clients trust the new key from {}. Until then they get no updates.",
+        ui::note(format!(
+            "clients trust the new key from {}. Until then they get no updates.",
             describe_time(unix_now() + wait)
-        );
+        ));
     }
     let epochs: Vec<String> = planned.iter().map(|r| r.epoch.to_string()).collect();
-    println!(
-        "\nCommit innship.toml, which now expects key epoch {}. New builds should pin the keys `innship key --env` prints.",
-        epochs.join(", ")
-    );
+    ui::next(format!(
+        "commit innship.toml, which now expects key epoch {}. New builds should pin the keys {} prints.",
+        epochs.join(", "),
+        ui::em("innship key --env")
+    ));
     if options.breach {
-        println!("\nWhat innship can't do for you:");
-        println!("  replace every other secret CI could read, such as signing certificates, tokens and INNSHIP_CONTENT_SECRET");
+        ui::heading("What innship can't do for you");
+        ui::bullet(format!(
+            "replace every other secret CI could read, such as signing certificates, tokens and {}",
+            ui::em("INNSHIP_CONTENT_SECRET")
+        ));
         if keys.secrets.as_deref() == Some("1password") {
-            println!("  replace the 1Password service account token CI uses, since it could read the old signing key");
+            ui::bullet("replace the 1Password service account token CI uses, since it could read the old signing key");
         }
         if keys.storage_credentials.as_deref().is_none_or(|c| c == "none") {
-            println!("  replace CI's storage credentials, since storage_credentials isn't set");
+            ui::bullet("replace CI's storage credentials, since storage_credentials isn't set");
         }
-        println!("  find out how CI was breached before publishing again");
+        ui::bullet("find out how CI was breached before publishing again");
     }
     Ok(())
 }
@@ -705,11 +732,11 @@ fn check_cosignable(config: &Config, rotations: &Rotations) -> Result<()> {
 
 fn describe_pending(rotations: &Rotations) {
     if let Some(pending) = &rotations.pending {
-        eprintln!(
-            "It replaces rotation {}, which only the backup key signed and which would take effect {}.",
+        ui::note(format!(
+            "it replaces rotation {}, which only the backup key signed and which would take effect {}",
             pending.epoch,
             describe_time(rotations.takes_effect().unwrap_or_default())
-        );
+        ));
     }
 }
 
@@ -726,16 +753,20 @@ fn get_cosignatures(pairs: &[(&Project, &KeyRotation)], backup: &SecretKey, trig
     let mut drafts = Vec::new();
     for (project, rotation) in pairs {
         let json = project.releases().stage_rotation(rotation, backup)?;
-        eprintln!("drafted {}", release::draft_key(rotation.epoch));
+        ui::done(format!("drafted {}", ui::em(release::draft_key(rotation.epoch))));
         drafts.push(json);
     }
-    match trigger {
+    let _waiting = match trigger {
         Some(trigger) => {
-            eprintln!("starting innship cosign through {}", trigger.describe());
+            ui::step(format!("starting {} through {}", ui::em("innship cosign"), trigger.describe()));
             trigger.run(Task::Cosign).context("innship cosign didn't finish in CI")?;
+            None
         }
-        None => eprintln!("Run `innship cosign` in CI now. Waiting for its signature..."),
-    }
+        None => Some(ui::Spinner::start(format!(
+            "run {} in CI now; waiting for its signature",
+            ui::em("innship cosign")
+        ))),
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if trigger.is_some() { 0 } else { 3600 });
     let mut cosignatures = vec![None; pairs.len()];
     loop {
@@ -746,8 +777,9 @@ fn get_cosignatures(pairs: &[(&Project, &KeyRotation)], backup: &SecretKey, trig
             }
         }
         if cosignatures.iter().all(Option::is_some) {
+            drop(_waiting);
             for (project, rotation) in pairs {
-                println!("CI co-signed rotation {} of {}", rotation.epoch, project.config.name()?);
+                ui::done(format!("CI co-signed rotation {} of {}", rotation.epoch, project.config.name()?));
             }
             return Ok(cosignatures.into_iter().flatten().collect());
         }
@@ -767,7 +799,7 @@ fn get_cosignatures(pairs: &[(&Project, &KeyRotation)], backup: &SecretKey, trig
 fn write_rotation(project: &Project, rotation: &KeyRotation, backup: &SecretKey, cosignature: Option<&[u8]>) -> Result<()> {
     let releases = project.releases();
     releases.write_rotation(rotation, backup, cosignature)?;
-    println!("wrote {}", rotation_key(rotation.epoch));
+    ui::done(format!("wrote {}", ui::em(rotation_key(rotation.epoch))));
     if cosignature.is_some() {
         releases.clear_draft(rotation.epoch)?;
     }
@@ -779,13 +811,16 @@ pub fn watch(cli: &Cli, config: Config) -> Result<()> {
     let scope = Scope::load(cli, config)?;
     let mut problems = Vec::new();
     let mut fine = Vec::new();
+    let mut skipped = std::collections::BTreeSet::new();
     for member in &scope.members {
         let label = scope.label(member);
         let lock = match scope.config.keys.lock.as_deref() {
             Some("r2" | "aws") => match scope.config.keys.lock(&keys::Project::from_config(member)?) {
                 Ok(lock) => lock,
                 Err(error) => {
-                    eprintln!("{label}skipped the lock check: {error:#}");
+                    if skipped.insert(format!("{error:#}")) {
+                        ui::note(format!("skipped the lock check: {error:#}"));
+                    }
                     None
                 }
             },
@@ -797,12 +832,12 @@ pub fn watch(cli: &Cli, config: Config) -> Result<()> {
     }
     if problems.is_empty() {
         for line in fine {
-            println!("ok: {line}");
+            ui::done(line);
         }
         return Ok(());
     }
     for problem in &problems {
-        eprintln!("problem: {problem}");
+        ui::problem(problem);
     }
     bail!(
         "{} problem{} with {}'s keys",
@@ -823,7 +858,9 @@ fn watch_one(cli: &Cli, config: &Config, lock: Option<&dyn keys::Lock>) -> Resul
         ));
     }
     for epoch in &rotations.overridden {
-        eprintln!("note: rotation {epoch}, signed with only the backup key, was replaced before it took effect");
+        ui::note(format!(
+            "rotation {epoch}, signed with only the backup key, was replaced before it took effect"
+        ));
     }
     let latest = rotations.target_epoch();
     match &rotations.pending {
@@ -833,11 +870,11 @@ fn watch_one(cli: &Cli, config: &Config, lock: Option<&dyn keys::Lock>) -> Resul
             pending.epoch,
             describe_time(rotations.takes_effect().unwrap_or_default())
         )),
-        Some(pending) => eprintln!(
-            "note: rotation {} takes effect {}; until then clients get no updates",
+        Some(pending) => ui::note(format!(
+            "rotation {} takes effect {}; until then clients get no updates",
             pending.epoch,
             describe_time(rotations.takes_effect().unwrap_or_default())
-        ),
+        )),
         None if latest > expected => problems.push(format!(
             "storage has rotation {latest}, but innship.toml expects {expected}; if nobody here ran innship rotate, \
              the backup key and the signing key have both leaked"
@@ -855,7 +892,7 @@ fn watch_one(cli: &Cli, config: &Config, lock: Option<&dyn keys::Lock>) -> Resul
         match lock.check() {
             Ok(false) => problems.push("rotations aren't protected in storage; run innship breach or set up the lock".into()),
             Ok(true) => {}
-            Err(error) => eprintln!("skipped the lock check: {error:#}"),
+            Err(error) => ui::note(format!("skipped the lock check: {error:#}")),
         }
     }
     let ok = format!("key epoch {latest}, signing key {}", fingerprint(&rotations.target()?));
@@ -874,14 +911,14 @@ pub fn key(cli: &Cli, config: Config, args: &KeyArgs) -> Result<()> {
         println!("INNSHIP_ROTATION_WAIT={}", rotations.wait);
     } else {
         println!("{}", trusted.key.encode());
-        eprintln!("key epoch {}, {}", trusted.epoch, fingerprint(&trusted.key));
+        eprintln!("{}", ui::dim(format!("key epoch {}, {}", trusted.epoch, fingerprint(&trusted.key))));
     }
     if let Some(pending) = &rotations.pending {
-        eprintln!(
+        ui::note(format!(
             "rotation {} is waiting to take effect until {}; these are the keys before it",
             pending.epoch,
             describe_time(rotations.takes_effect().unwrap_or_default())
-        );
+        ));
     }
     Ok(())
 }
@@ -917,7 +954,7 @@ pub fn backup(cli: &Cli, config: Config, command: &Backup) -> Result<()> {
     match command {
         Backup::Check => {
             load_backup(holder.as_ref(), &rotations)?;
-            println!("the backup key in {} is the current one", holder.describe());
+            ui::done(format!("the backup key in {} is the current one", holder.describe()));
         }
         Backup::Sheet => write_down(&load_backup(holder.as_ref(), &rotations)?, holder.as_ref())?,
         Backup::Restore { from_env } => {
@@ -930,7 +967,7 @@ pub fn backup(cli: &Cli, config: Config, command: &Backup) -> Result<()> {
                 bail!("that isn't the current backup key");
             }
             holder.store(&key)?;
-            println!("stored the backup key in {}", holder.describe());
+            ui::done(format!("stored the backup key in {}", holder.describe()));
         }
         Backup::Rotate { .. } => unreachable!("handled above"),
     }
@@ -963,13 +1000,13 @@ fn rotate_backup(cli: &Cli, config: Config, backup_only: bool, yes: bool) -> Res
             releases: Default::default(),
             backup: Some(new.public().encode()),
         };
-        eprintln!(
-            "{}Rotation {} keeps the signing key and moves to the new backup key {}, kept in {}.",
+        ui::heading(format!(
+            "{}Rotation {} keeps the signing key and moves to the new backup key {}, kept in {}",
             scope.label(&project.config),
             rotation.epoch,
-            fingerprint(&new.public()),
+            ui::em(fingerprint(&new.public())),
             holder.describe()
-        );
+        ));
         describe_pending(rotations);
         planned.push(rotation);
     }
@@ -979,18 +1016,22 @@ fn rotate_backup(cli: &Cli, config: Config, backup_only: bool, yes: bool) -> Res
         .map(|r| r.wait)
         .max()
         .unwrap_or_default();
+    eprintln!();
     if backup_only {
-        eprintln!(
-            "Only the backup key signs it, so clients get no updates until it takes effect {} later.",
+        ui::warn(format!(
+            "only the backup key signs it, so clients get no updates until it takes effect {} later",
             describe_wait(wait)
-        );
+        ));
     } else {
         eprintln!(
             "CI co-signs it with the current signing key {}, and it takes effect at once.",
             describe_trigger(trigger.as_deref())
         );
     }
-    eprintln!("The old backup key can't sign anything after it. A rotation can't be changed or removed.");
+    eprintln!(
+        "{}",
+        ui::bold("The old backup key can't sign anything after it. A rotation can't be changed or removed.")
+    );
     if !prompt::confirm("Go ahead?", yes)? {
         bail!("nothing was changed");
     }
@@ -1003,14 +1044,14 @@ fn rotate_backup(cli: &Cli, config: Config, backup_only: bool, yes: bool) -> Res
         write_rotation(project, rotation, &old, cosignature.as_deref())?;
     }
     if let Err(error) = holder.store(&new) {
-        eprintln!("couldn't store the new backup key in {}: {error:#}", holder.describe());
-        eprintln!("Write it down now; it's the backup key from here on.");
+        ui::problem(format!("couldn't store the new backup key in {}: {error:#}", holder.describe()));
+        ui::warn("write it down now; it's the backup key from here on");
         write_down(&new, holder.as_ref())?;
         return Err(error);
     }
-    println!("stored the new backup key in {}", holder.describe());
+    ui::done(format!("stored the new backup key in {}", holder.describe()));
     write_down(&new, holder.as_ref())?;
-    println!("\nCommit innship.toml, which now expects the new key epoch. Throw away any copy of the old backup key.");
+    ui::next("commit innship.toml, which now expects the new key epoch. Throw away any copy of the old backup key.");
     Ok(())
 }
 
@@ -1102,33 +1143,37 @@ fn check_backup(key: &SecretKey, holder: &dyn BackupHolder, rotations: &Rotation
 
 fn warn_skipped(rotations: &Rotations) {
     for epoch in &rotations.skipped {
-        eprintln!(
-            "warning: {} isn't signed with the backup key, so something else can write under keys/",
-            rotation_key(*epoch)
-        );
+        ui::warn(format!(
+            "{} isn't signed with the backup key, so something else can write under keys/",
+            ui::em(rotation_key(*epoch))
+        ));
     }
 }
 
 /// Shows the backup key sheet and waits until its last group is typed back.
 fn write_down(key: &SecretKey, holder: &dyn BackupHolder) -> Result<()> {
     if !prompt::interactive() {
-        eprintln!("warning: run innship backup sheet in a terminal and write the backup key down");
+        ui::warn(format!(
+            "run {} in a terminal and write the backup key down",
+            ui::em("innship backup sheet")
+        ));
         return Ok(());
     }
     let sheet = sheet::encode(key);
     eprintln!(
-        "\nWrite the backup key down and keep it somewhere safe, away from this computer. It's the way back if {} is lost.\n\n    {sheet}\n",
-        holder.describe()
+        "\nWrite the backup key down and keep it somewhere safe, away from this computer. It's the way back if {} is lost.\n\n    {}\n",
+        holder.describe(),
+        ui::bold(&sheet)
     );
     loop {
         let typed = prompt::hidden("Type its last four characters to show you've written it down:")?;
         if typed.trim().eq_ignore_ascii_case(sheet::last_group(&sheet)) {
             break;
         }
-        eprintln!("That doesn't match. Check what you wrote.");
+        eprintln!("{}", ui::yellow("That doesn't match. Check what you wrote."));
     }
     eprint!("\x1b[5A\x1b[J");
-    eprintln!("The backup key is written down.");
+    ui::done("the backup key is written down");
     Ok(())
 }
 
@@ -1221,7 +1266,7 @@ fn pick(flag: Option<&str>, configured: Option<&str>, ask: impl FnOnce() -> Resu
 
 fn record_epoch(config: &Config, epoch: u64) -> Result<()> {
     let Some(path) = &config.path else {
-        eprintln!("warning: set epoch = {epoch} under [keys] in innship.toml");
+        ui::warn(format!("set epoch = {epoch} under [keys] in innship.toml"));
         return Ok(());
     };
     config::edit(path, |document| match &config.project {
@@ -1245,7 +1290,7 @@ fn workflows(config: &Config, project: &keys::Project) -> Result<Vec<(PathBuf, S
         .and_then(|path| std::path::absolute(path).ok())
         .and_then(|path| path.strip_prefix(std::path::absolute(&root).ok()?).ok().map(Path::to_owned))
         .unwrap_or_else(|| PathBuf::from("innship.toml"));
-    let config_env = format!("      INNSHIP_CONFIG: {}\n", config_path.to_string_lossy().replace('\\', "/"));
+    let config_env = format!("          INNSHIP_CONFIG: {}\n", config_path.to_string_lossy().replace('\\', "/"));
     let environment = keys
         .github
         .environment
@@ -1268,7 +1313,7 @@ fn workflows(config: &Config, project: &keys::Project) -> Result<Vec<(PathBuf, S
             }
         } else {
             for name in names {
-                secrets.push_str(&format!("      {name}: ${{{{ secrets.{name} }}}}\n"));
+                secrets.push_str(&format!("          {name}: ${{{{ secrets.{name} }}}}\n"));
             }
         }
         files.push((
@@ -1367,6 +1412,42 @@ pub fn fingerprint(key: &PublicKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_what_init_doesnt_need_to_change() {
+        let mut document: DocumentMut = "name = \"app\" # mine\ncontext = \"app/release/v1\\n\"\n".parse().unwrap();
+        set_missing(&mut document, "name", value("other"));
+        set_missing(&mut document, "context", one_line("other/v1\n").unwrap());
+        set_missing(&mut document, "storage", value("s3://bucket/app"));
+        assert_eq!(
+            document.to_string(),
+            "name = \"app\" # mine\ncontext = \"app/release/v1\\n\"\nstorage = \"s3://bucket/app\"\n"
+        );
+        let mut fresh = DocumentMut::new();
+        set_missing(&mut fresh, "context", one_line("app/v1\n").unwrap());
+        assert_eq!(fresh.to_string(), "context = \"app/v1\\n\"\n");
+    }
+
+    #[test]
+    fn nests_workflow_env_under_its_step() {
+        for secrets in ["github", "1password"] {
+            let text = format!("name = \"app\"\nstorage = \"s3://bucket/app\"\n[keys]\nsecrets = \"{secrets}\"\ntrigger = \"github\"\n");
+            let config = Config::parse(&text, Path::new("/nonexistent/innship.toml")).unwrap();
+            let project = keys::Project::from_config(&config).unwrap();
+            let files = workflows(&config, &project).unwrap();
+            assert_eq!(files.len(), 2);
+            for (file, contents) in files {
+                let lines: Vec<&str> = contents.lines().collect();
+                let envs: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].trim() == "env:").collect();
+                assert!(!envs.is_empty(), "{}", file.display());
+                for i in envs {
+                    let depth = |line: &str| line.len() - line.trim_start().len();
+                    let next = lines.get(i + 1).copied().unwrap_or_default();
+                    assert_eq!(depth(next), depth(lines[i]) + 2, "{}:\n{contents}", file.display());
+                }
+            }
+        }
+    }
 
     #[test]
     fn describes_times_and_waits() {

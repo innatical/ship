@@ -12,6 +12,8 @@ name = "innship"
 path = "src/main.rs"
 
 [dependencies]
+anstream = "1"
+anstyle = "1"
 anyhow.workspace = true
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 base64.workspace = true

@@ -151,7 +151,7 @@ impl Trigger for Github {
             )
         })?;
         let id = self.find_run(&before, since)?.to_string();
-        eprintln!("watching run {id} of {} in {}", self.workflow, self.repo);
+        crate::ui::step(format!("watching run {id} of {} in {}", self.workflow, self.repo));
         cli::run_attached(&self.program, &["run", "watch", &id, "--repo", &self.repo, "--exit-status"]).with_context(|| {
             format!(
                 "the {} run failed; see `gh run view {id} --repo {} --log-failed`",
