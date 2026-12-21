@@ -38,6 +38,7 @@ impl Project {
 
     fn innship(&self, args: &[&str]) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_innship"))
+            .env_remove("GITHUB_ACTIONS")
             .args(args)
             .current_dir(&self.dir)
             .env("INNSHIP_SIGNING_KEY", SEED)
@@ -431,6 +432,7 @@ fn refuses_replayed_pointers_and_follows_key_rotations() {
 
     let cli = |args: &[&str], signing: &str| {
         Command::new(env!("CARGO_BIN_EXE_innship"))
+            .env_remove("GITHUB_ACTIONS")
             .args(args)
             .current_dir(&project.dir)
             .env("INNSHIP_SIGNING_KEY", signing)
@@ -526,6 +528,7 @@ path = "backup.key"
     let signing_key = || fs::read_to_string(dir.join("secrets/INNSHIP_SIGNING_KEY")).unwrap();
     let innship = |args: &[&str], signing: Option<&str>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_innship"));
+        command.env_remove("GITHUB_ACTIONS");
         command
             .args(args)
             .current_dir(&dir)
@@ -722,6 +725,7 @@ path = "backup.key"
     let signing_key = || fs::read_to_string(dir.join("secrets/INNSHIP_SIGNING_KEY")).unwrap();
     let innship = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_innship"))
+            .env_remove("GITHUB_ACTIONS")
             .args(args)
             .current_dir(&dir)
             .env("INNSHIP_BIN", env!("CARGO_BIN_EXE_innship"))

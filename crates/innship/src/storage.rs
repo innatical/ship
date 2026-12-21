@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle, actions::ListObjectsV2};
 use ureq::Agent;
 
-use crate::config::Config;
+use crate::{cloudflare, config::Config};
 
 pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 pub const POINTER: &str = "public, max-age=60";
@@ -19,6 +19,8 @@ const SIGNED_FOR: Duration = Duration::from_secs(3600);
 pub enum Storage {
     Dir(PathBuf),
     S3(Box<S3>),
+    /// R2 through the Cloudflare API, when there are no S3 credentials but there is a Cloudflare token.
+    Cloudflare(Box<cloudflare::Objects>, String),
 }
 
 pub struct S3 {
@@ -62,6 +64,14 @@ impl Storage {
             _ => UrlStyle::VirtualHost,
         };
         let endpoint = endpoint.unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+        let prefix = prefix.trim_matches('/').to_owned();
+        let r2 = cloudflare::r2_endpoint(&endpoint);
+        if let (None, Some((account, jurisdiction))) = (Credentials::from_env(), &r2) {
+            let token = cloudflare::token()
+                .context("set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY to R2 credentials, or let innship use the Cloudflare API")?;
+            let objects = cloudflare::Objects::new(cloudflare::api(), token, account.clone(), jurisdiction.clone(), name.to_owned());
+            return Ok(Self::Cloudflare(Box::new(objects), prefix));
+        }
         let endpoint = endpoint
             .parse()
             .with_context(|| format!("the S3 endpoint {endpoint:?} isn't a URL"))?;
@@ -76,7 +86,7 @@ impl Storage {
         Ok(Self::S3(Box::new(S3 {
             bucket,
             credentials,
-            prefix: prefix.trim_matches('/').to_owned(),
+            prefix,
             agent,
         })))
     }
@@ -115,6 +125,7 @@ impl Storage {
                     ),
                 }
             }
+            Self::Cloudflare(objects, prefix) => objects.get(&Self::object(prefix, key)),
         }
     }
 
@@ -141,6 +152,7 @@ impl Storage {
                 std::io::copy(&mut response.body_mut().with_config().limit(u64::MAX).reader(), &mut file)?;
                 Ok(())
             }
+            Self::Cloudflare(objects, prefix) => objects.download(&Self::object(prefix, key), to),
         }
     }
 
@@ -182,6 +194,7 @@ impl Storage {
                 }
                 Ok(())
             }
+            Self::Cloudflare(objects, prefix) => objects.put(&Self::object(prefix, key), body, content_type, cache_control),
         }
     }
 
@@ -213,6 +226,7 @@ impl Storage {
                     ),
                 }
             }
+            Self::Cloudflare(objects, prefix) => objects.delete(&Self::object(prefix, key)),
         }
     }
 
@@ -264,6 +278,16 @@ impl Storage {
                         None => break,
                     }
                 }
+                keys.sort();
+                Ok(keys)
+            }
+            Self::Cloudflare(objects, prefix) => {
+                let strip = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
+                let mut keys: Vec<(String, Option<u64>)> = objects
+                    .list(&Self::object(prefix, under))?
+                    .into_iter()
+                    .filter_map(|(key, modified)| key.strip_prefix(&strip).map(|key| (key.to_owned(), modified)))
+                    .collect();
                 keys.sort();
                 Ok(keys)
             }

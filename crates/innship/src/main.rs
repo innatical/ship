@@ -1,3 +1,4 @@
+mod cloudflare;
 mod config;
 mod github;
 mod keys;
@@ -547,30 +548,25 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Status => {
             let scope = manage::Scope::load(&cli, config)?;
             let group = scope.is_group();
-            for member in scope.members {
-                let project = Project::open(&cli, member)?;
-                if group {
-                    ui::println!("{}", ui::bold(project.config.name()?));
-                }
-                ui::print!("{}", project.releases().status()?);
-                if let Some(rotations) = &project.rotations {
-                    ui::println!(
-                        "{} epoch {}, {}",
-                        ui::bold("signing key"),
-                        rotations.trusted.epoch,
-                        ui::em(manage::fingerprint(&rotations.trusted.key))
-                    );
-                    if let Some(pending) = &rotations.pending {
-                        ui::println!(
-                            "{} rotation {} to {} takes effect {}; until then clients trust no signing key",
-                            ui::yellow("!"),
-                            pending.epoch,
-                            manage::fingerprint(&project.public),
-                            manage::describe_time(rotations.takes_effect().unwrap_or_default())
-                        );
-                    }
-                }
-            }
+            let spinner = ui::Spinner::start(match group {
+                true => format!("reading {} projects", scope.members.len()),
+                false => "reading the project".into(),
+            });
+            let reports: Vec<Result<String>> = std::thread::scope(|threads| {
+                let cli = &cli;
+                let running: Vec<_> = scope
+                    .members
+                    .into_iter()
+                    .map(|member| threads.spawn(move || status_report(cli, member, group)))
+                    .collect();
+                running
+                    .into_iter()
+                    .map(|thread| thread.join().expect("status doesn't panic"))
+                    .collect()
+            });
+            drop(spinner);
+            let reports = reports.into_iter().collect::<Result<Vec<_>>>()?;
+            ui::print!("{}", reports.join("\n"));
             Ok(())
         }
         Commands::Macos { command } => {
@@ -606,6 +602,34 @@ fn signature_path(file: &Path) -> PathBuf {
     let mut name = file.as_os_str().to_owned();
     name.push(SIG);
     PathBuf::from(name)
+}
+
+/// What `innship status` shows for one project.
+fn status_report(cli: &Cli, member: Config, group: bool) -> Result<String> {
+    let project = Project::open(cli, member)?;
+    let mut out = String::new();
+    if group {
+        out.push_str(&format!("{}\n", ui::bold(ui::em(project.config.name()?))));
+    }
+    out.push_str(&project.releases().status()?);
+    if let Some(rotations) = &project.rotations {
+        out.push_str(&format!(
+            "{} epoch {}, {}\n",
+            ui::bold("signing key"),
+            rotations.trusted.epoch,
+            ui::em(manage::fingerprint(&rotations.trusted.key))
+        ));
+        if let Some(pending) = &rotations.pending {
+            out.push_str(&format!(
+                "{} rotation {} to {} takes effect {}; until then clients trust no signing key\n",
+                ui::yellow("!"),
+                pending.epoch,
+                manage::fingerprint(&project.public),
+                manage::describe_time(rotations.takes_effect().unwrap_or_default())
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn keygen(out: Option<&Path>, public: Option<&Path>, content: bool) -> Result<()> {

@@ -93,12 +93,14 @@ Secrets only come from the environment:
 | `INNSHIP_CONTENT_SECRET` | Encrypting private builds and deriving their keys |
 | `INNSHIP_BACKUP_KEY` | The backup key, when `backup = "env"`; on your own machine and never in CI |
 | `INNSHIP_BACKUP_PASSPHRASE` | The passphrase of the backup key file, when `backup = "file"` |
-| `CLOUDFLARE_API_TOKEN` | Replacing R2 credentials and setting the bucket lock, on your own machine |
+| `CLOUDFLARE_API_TOKEN` | Replacing R2 credentials and setting the bucket lock, on your own machine, and reaching R2 storage without S3 credentials |
 | `GH_TOKEN` or `GITHUB_TOKEN` | `--github-release`, through the `gh` command |
 | `INNSHIP_APPLE_CERTIFICATE`, `INNSHIP_APPLE_CERTIFICATE_PASSWORD` | A base64 Developer ID `.p12` and its password |
 | `INNSHIP_APPLE_IDENTITY` | The signing identity, set by `innship macos keychain` |
 | `INNSHIP_APPLE_API_KEY`, `INNSHIP_APPLE_API_KEY_ID`, `INNSHIP_APPLE_API_ISSUER` | An App Store Connect API key for notarization, as the `.p8` contents or a path |
 | `INNSHIP_APPLE_NOTARY_PROFILE` | A notarytool keychain profile, instead of the API key |
+
+On your own machine, R2 storage needs no S3 credentials. When the S3 endpoint is an R2 one and `AWS_ACCESS_KEY_ID` isn't set, innship reaches the bucket through the Cloudflare API instead, with `CLOUDFLARE_API_TOKEN` or else the account you're signed in to with `wrangler login`. That way `innship status`, `rotate` and the other commands work without a key in your shell. The Cloudflare API takes files up to 300 MiB, so publishing bigger files still needs S3 credentials.
 
 ## Commands
 

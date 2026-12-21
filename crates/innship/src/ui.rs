@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-pub use anstream::{eprint, eprintln, print, println};
+pub use anstream::{eprint, eprintln, print};
 use anstyle::{AnsiColor, Color, Style};
 
 const GREEN: Style = fg(AnsiColor::Green);
@@ -127,12 +127,13 @@ pub fn label(name: &str) -> String {
     format!("{}: ", Paint(BOLD, name))
 }
 
-/// A GitHub Actions annotation, which shows the message on the run's summary page.
+/// A GitHub Actions annotation, which shows the message on the run's summary page. It goes to stderr, so it never
+/// mixes with what a command prints for scripts.
 fn annotate(level: &str, message: &str) {
     if in_github_actions() {
         let escaped = message.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
         let message = anstream::adapter::strip_str(&escaped).to_string();
-        std::println!("::{level} title=innship::{message}");
+        std::eprintln!("::{level} title=innship::{message}");
     }
 }
 

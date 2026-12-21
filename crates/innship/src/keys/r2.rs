@@ -7,16 +7,16 @@ use serde_json::{Value, json};
 use ureq::Agent;
 
 use super::{CredentialIssuer, Credentials, Lock, Project, R2Keys};
+use crate::cloudflare::{self, Token};
 
-const DEFAULT_API: &str = "https://api.cloudflare.com/client/v4";
-const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+const PERMISSIONS: &str = "\"Account API Tokens: Edit\" and \"Workers R2 Storage: Edit\"";
 const OBJECT_WRITE: &str = "Workers R2 Storage Bucket Item Write";
 const BUCKET_SCOPE: &str = "com.cloudflare.edge.r2.bucket";
 const PER_PAGE: u64 = 50;
 
 pub struct R2 {
     api: String,
-    token: String,
+    token: Token,
     account: String,
     jurisdiction: String,
     bucket: String,
@@ -33,16 +33,12 @@ enum Method {
 
 impl R2 {
     pub fn new(keys: &R2Keys, project: &Project) -> Result<Self> {
-        let api = std::env::var("INNSHIP_CLOUDFLARE_API").unwrap_or_else(|_| DEFAULT_API.into());
-        let token = std::env::var(TOKEN).ok().filter(|token| !token.trim().is_empty()).ok_or_else(|| {
-            anyhow!(
-                "set {TOKEN} to a Cloudflare API token with the \"Account API Tokens: Edit\" and \"Workers R2 Storage: Edit\" permissions"
-            )
-        })?;
-        Self::with(api, token.trim().to_owned(), keys, project)
+        let token =
+            cloudflare::token().with_context(|| format!("innship needs a Cloudflare API token with the {PERMISSIONS} permissions"))?;
+        Self::with(cloudflare::api(), token, keys, project)
     }
 
-    fn with(api: String, token: String, keys: &R2Keys, project: &Project) -> Result<Self> {
+    fn with(api: String, token: Token, keys: &R2Keys, project: &Project) -> Result<Self> {
         let Some(account) = keys.account_id.clone().filter(|id| !id.is_empty()) else {
             bail!("set account_id in [keys.r2] to the Cloudflare account id that owns the bucket");
         };
@@ -100,11 +96,14 @@ impl R2 {
         } else {
             messages.join("; ")
         };
+        if matches!(status, 401 | 403) {
+            bail!("Cloudflare couldn't {what}: {detail}; {}", self.token.hint(PERMISSIONS));
+        }
         bail!("Cloudflare couldn't {what}: {detail}")
     }
 
     fn prepare<B>(&self, request: ureq::RequestBuilder<B>, path: &str) -> ureq::RequestBuilder<B> {
-        let request = request.header("authorization", format!("Bearer {}", self.token));
+        let request = request.header("authorization", format!("Bearer {}", self.token.value));
         if path.starts_with("r2/") && self.jurisdiction != "default" {
             request.header("cf-r2-jurisdiction", &self.jurisdiction)
         } else {
@@ -319,7 +318,11 @@ mod tests {
             account_id: Some("acct".into()),
             jurisdiction: jurisdiction.map(str::to_owned),
         };
-        R2::with(api, "tok".into(), &keys, &project).unwrap()
+        let token = Token {
+            value: "tok".into(),
+            source: cloudflare::Source::Env,
+        };
+        R2::with(api, token, &keys, &project).unwrap()
     }
 
     fn ok(result: Value) -> (u16, Value) {

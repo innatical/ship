@@ -179,7 +179,7 @@ account_id = "..."
 jurisdiction = "eu"          # only for buckets outside the default jurisdiction
 ```
 
-innship reads a Cloudflare API token from `CLOUDFLARE_API_TOKEN`. It needs permission to edit account API tokens, to make and revoke CI's credentials, and to edit R2 storage, to set the bucket lock. CI's credentials are account API tokens that can only read and write this bucket, named `innship <name> epoch <n>`. The lock is a bucket lock rule that keeps everything under `keys/` forever.
+innship reads a Cloudflare API token from `CLOUDFLARE_API_TOKEN`, or uses your `wrangler login` when that isn't set. The token needs permission to edit account API tokens, to make and revoke CI's credentials, and to edit R2 storage, to set the bucket lock. wrangler's login can set the lock but can't make API tokens, so `init`, `rotate` and `breach` need `CLOUDFLARE_API_TOKEN` when `storage_credentials = "r2"`. CI's credentials are account API tokens that can only read and write this bucket, named `innship <name> epoch <n>`. The lock is a bucket lock rule that keeps everything under `keys/` forever.
 
 ### AWS
 

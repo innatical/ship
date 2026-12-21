@@ -114,7 +114,7 @@ pub struct CommandKeys {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct R2Keys {
-    /// The Cloudflare account id. The API token comes from CLOUDFLARE_API_TOKEN.
+    /// The Cloudflare account id. The API token comes from CLOUDFLARE_API_TOKEN, or else from wrangler's login.
     pub account_id: Option<String>,
     /// The bucket's jurisdiction, such as eu. Defaults to default.
     pub jurisdiction: Option<String>,
