@@ -209,7 +209,6 @@ fn percent_decode(text: &str) -> String {
 mod tests {
     use std::{
         fs,
-        os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
     };
 
@@ -219,12 +218,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("innship-aws-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let program = dir.join("aws");
-        fs::write(
+        crate::keys::cli::write_stub(
             &program,
-            format!("#!/bin/sh\ndir=\"$(dirname \"$0\")\"\necho \"$*\" >> \"$dir/argv\"\n{script}\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ndir=\"$(dirname \"$0\")\"\necho \"$*\" >> \"$dir/argv\"\n{script}\n"),
+        );
         let project = Project {
             name: "example".into(),
             bucket: Some("releases".into()),

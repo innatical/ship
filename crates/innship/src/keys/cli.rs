@@ -59,3 +59,13 @@ pub fn shell(script: &str) -> Command {
         command
     }
 }
+
+/// Writes an executable test stub from a child process, since an open write handle in this one can leak into
+/// another test thread's fork and make running the stub fail with ETXTBSY on Linux.
+#[cfg(all(test, unix))]
+pub fn write_stub(path: &std::path::Path, script: &str) {
+    let path = path.to_str().expect("a UTF-8 path");
+    let mut command = Command::new("sh");
+    command.args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh", path]);
+    run_with(&mut command, "sh", Some(script.as_bytes())).unwrap();
+}

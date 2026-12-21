@@ -160,7 +160,6 @@ mod tests {
     mod stubbed {
         use std::{
             fs,
-            os::unix::fs::PermissionsExt,
             path::{Path, PathBuf},
         };
 
@@ -171,12 +170,10 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             let script = dir.join("glab");
-            fs::write(
+            crate::keys::cli::write_stub(
                 &script,
-                format!("#!/bin/sh\nD='{}'\nprintf '%s\\n' \"$*\" >> \"$D/args\"\n{body}\n", dir.display()),
-            )
-            .unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+                &format!("#!/bin/sh\nD='{}'\nprintf '%s\\n' \"$*\" >> \"$D/args\"\n{body}\n", dir.display()),
+            );
             let keys = GitlabKeys {
                 project: Some("group/app".into()),
                 ..Default::default()
