@@ -1,6 +1,8 @@
 mod config;
 mod github;
+mod keys;
 mod macos;
+mod manage;
 mod release;
 mod storage;
 
@@ -13,11 +15,11 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use innship_core::{MANIFEST, SIG, SecretKey};
+use innship_core::{MANIFEST, PublicKey, SIG, SecretKey};
 
 use crate::{
     config::Config,
-    release::{Publish, Releases},
+    release::{Publish, Releases, Rotations},
     storage::Storage,
 };
 
@@ -92,7 +94,16 @@ enum Commands {
         /// Encrypts the release as a private build. Channels marked private in innship.toml always are.
         #[arg(long)]
         private: bool,
-        #[arg(required = true)]
+        /// Publishes the files of this published release under the new version, without rebuilding them.
+        #[arg(long, value_name = "VERSION")]
+        from: Option<String>,
+        /// The oldest version of something this release runs on, as name=version. Repeat for more.
+        #[arg(long, value_name = "NAME=VERSION")]
+        requires: Vec<String>,
+        /// Signs anything else with the release, as name=value. JSON values are kept as JSON. Repeat for more.
+        #[arg(long, value_name = "NAME=VALUE")]
+        meta: Vec<String>,
+        #[arg(required_unless_present = "from")]
         files: Vec<PathBuf>,
     },
     /// Points a channel at a published release.
@@ -106,7 +117,38 @@ enum Commands {
         force: bool,
     },
     /// Revokes a release and moves every channel on it back to the newest earlier one.
-    Revoke { version: String },
+    Revoke {
+        #[arg(required_unless_present = "below")]
+        version: Option<String>,
+        /// Revokes every version below this one instead.
+        #[arg(long, conflicts_with = "version")]
+        below: Option<String>,
+    },
+    /// Re-signs the channel pointers and the index so they don't expire. Run it on a schedule when lifetime is set.
+    Refresh,
+    /// Makes the project's signing and backup keys, puts each where it belongs, and writes innship.toml.
+    Init(manage::InitArgs),
+    /// Moves the project to a new signing key, signed with the backup key and co-signed by CI's current one, so
+    /// clients follow it at once.
+    Rotate(manage::RotateArgs),
+    /// Retires a leaked signing key and every release uploaded since it may have leaked, replaces CI's signing key and
+    /// storage credentials, and has CI re-sign what's left.
+    Breach(manage::BreachArgs),
+    /// Re-signs the releases the newest key rotation kept with INNSHIP_SIGNING_KEY, the key it moved to, and moves
+    /// channels off the ones it dropped.
+    Resign,
+    /// Co-signs the drafted rotation with INNSHIP_SIGNING_KEY, so it takes effect without waiting. Runs in CI.
+    Cosign,
+    /// Looks after the backup key.
+    Backup {
+        #[command(subcommand)]
+        command: manage::Backup,
+    },
+    /// Fails if storage has a rotation innship.toml doesn't expect, or anything else about the keys is wrong. Run it
+    /// on a schedule.
+    Watch,
+    /// Prints the project's current signing key, for apps to pin.
+    Key(manage::KeyArgs),
     /// Shows each channel's release and every published version.
     Status,
     /// Signs and notarizes for macOS.
@@ -151,7 +193,13 @@ fn main() -> ExitCode {
 struct Project {
     config: Config,
     context: Vec<u8>,
-    public: innship_core::PublicKey,
+    /// The key in innship.toml, which signed the project's first releases.
+    first: PublicKey,
+    /// The key releases are signed with now, after any rotations.
+    public: PublicKey,
+    epoch: u64,
+    /// The rotations in storage, when innship.toml has a backup key.
+    rotations: Option<Rotations>,
     storage: Storage,
 }
 
@@ -163,10 +211,32 @@ impl Project {
             .as_deref()
             .or(config.storage.as_deref())
             .context("set storage in innship.toml or pass --storage")?;
+        config.lifetime()?;
+        let context = config.context(None)?;
+        let first = config.require_public_key()?;
+        let storage = Storage::open(url, &config)?;
+        let rotations = match config.backup_public_key()? {
+            Some(backup) => Some(release::rotations(
+                &storage,
+                config.name()?,
+                &context,
+                &first,
+                &backup,
+                config.rotation_wait()?,
+            )?),
+            None => None,
+        };
+        let (public, epoch) = match &rotations {
+            Some(rotations) => (rotations.target()?, rotations.target_epoch()),
+            None => (first.clone(), 0),
+        };
         Ok(Self {
-            context: config.context(None)?,
-            public: config.require_public_key()?,
-            storage: Storage::open(url, &config)?,
+            context,
+            first,
+            public,
+            epoch,
+            rotations,
+            storage,
             config,
         })
     }
@@ -177,6 +247,9 @@ impl Project {
             context: &self.context,
             public: &self.public,
             storage: &self.storage,
+            includes: self.config.includes(),
+            lifetime: self.config.lifetime().unwrap_or_default(),
+            kept: None,
         }
     }
 
@@ -243,13 +316,27 @@ fn run(cli: Cli) -> Result<()> {
             github_release,
             force,
             private,
+            from,
+            requires,
+            meta,
             files,
         } => {
             let project = Project::open(&cli, config)?;
             let secret = project.signing_key()?;
             let releases = project.releases();
+            let requires = pairs(requires, "--requires")?;
+            let meta = pairs(meta, "--meta")?
+                .into_iter()
+                .map(|(name, value)| {
+                    let value = serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value));
+                    (name, value)
+                })
+                .collect();
             let publish = Publish {
                 channel: channel.as_deref(),
+                from: from.as_deref(),
+                requires,
+                meta,
                 required: project.config.assets.values().map(String::as_str).collect(),
                 force: *force,
                 private: *private,
@@ -262,9 +349,12 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(tag) = github_release {
                 let dir = std::env::temp_dir().join(format!("innship-publish-{}", std::process::id()));
                 fs::create_dir_all(&dir)?;
-                let manifest = dir.join(MANIFEST);
+                let manifest = dir.join(format!("{}-{MANIFEST}", releases.name));
                 fs::write(&manifest, &published.manifest)?;
                 fs::write(signature_path(&manifest), &published.signature)?;
+                if from.is_some() {
+                    bail!("--github-release needs the files themselves, not --from");
+                }
                 let mut attach = files.clone();
                 attach.extend([manifest.clone(), signature_path(&manifest)]);
                 let title = format!("{} {}", releases.name, published.version);
@@ -291,18 +381,96 @@ fn run(cli: Cli) -> Result<()> {
             println!("{to} is on {version}");
             Ok(())
         }
-        Commands::Revoke { version } => {
+        Commands::Revoke { version, below } => {
             let project = Project::open(&cli, config)?;
-            let moved = project.releases().revoke(version, &project.signing_key()?)?;
-            println!("revoked {version}");
+            let secret = project.signing_key()?;
+            let moved = match (version, below) {
+                (_, Some(below)) => {
+                    let moved = project.releases().revoke_below(below, &secret)?;
+                    println!("revoked everything below {below}");
+                    moved
+                }
+                (Some(version), None) => {
+                    let moved = project.releases().revoke(version, &secret)?;
+                    println!("revoked {version}");
+                    moved
+                }
+                (None, None) => bail!("name a version or pass --below"),
+            };
             for (channel, to) in moved {
-                println!("{channel} is back on {to}");
+                println!("{channel} is on {to}");
             }
+            Ok(())
+        }
+        Commands::Refresh => {
+            let project = Project::open(&cli, config)?;
+            let count = project.releases().refresh(&project.signing_key()?)?;
+            println!("re-signed {count} channel pointers and the index");
+            Ok(())
+        }
+        Commands::Init(args) => manage::init(&cli, args),
+        Commands::Rotate(args) => manage::rotate(&cli, config, args),
+        Commands::Breach(args) => manage::breach(&cli, config, args),
+        Commands::Backup { command } => manage::backup(&cli, config, command),
+        Commands::Watch => manage::watch(&cli, config),
+        Commands::Key(args) => manage::key(&cli, config, args),
+        Commands::Resign => {
+            let project = Project::open(&cli, config)?;
+            let rotation = project
+                .rotations
+                .as_ref()
+                .and_then(|rotations| rotations.last_key_change(&project.first))
+                .context("there's no key rotation to re-sign for")?;
+            let secret = project.signing_key()?;
+            let releases = Releases {
+                kept: Some(&rotation.releases),
+                ..project.releases()
+            };
+            let resigned = releases.resign(rotation, &secret)?;
+            println!("re-signed {} releases for key epoch {}", resigned.releases, rotation.epoch);
+            for version in &resigned.revoked {
+                println!("revoked {version}, which the rotation dropped");
+            }
+            for (channel, to) in &resigned.moved {
+                println!("{channel} is on {to}");
+            }
+            for channel in &resigned.stranded {
+                println!("{channel} has no release the rotation kept, so it gets no updates until you publish to it");
+            }
+            Ok(())
+        }
+        Commands::Cosign => {
+            let project = Project::open(&cli, config)?;
+            let rotations = project
+                .rotations
+                .as_ref()
+                .context("set backup_key in innship.toml to co-sign rotations")?;
+            let rotation = project.releases().cosign(rotations, &project.config.signing_key(None)?)?;
+            println!(
+                "co-signed rotation {} to the key {}",
+                rotation.epoch,
+                manage::fingerprint(&PublicKey::parse(&rotation.key)?)
+            );
             Ok(())
         }
         Commands::Status => {
             let project = Project::open(&cli, config)?;
             print!("{}", project.releases().status()?);
+            if let Some(rotations) = &project.rotations {
+                println!(
+                    "signing key epoch {}: {}",
+                    rotations.trusted.epoch,
+                    manage::fingerprint(&rotations.trusted.key)
+                );
+                if let Some(pending) = &rotations.pending {
+                    println!(
+                        "rotation {} to {} takes effect {}; until then clients trust no signing key",
+                        pending.epoch,
+                        manage::fingerprint(&project.public),
+                        manage::describe_time(rotations.takes_effect().unwrap_or_default())
+                    );
+                }
+            }
             Ok(())
         }
         Commands::Macos { command } => {
@@ -320,6 +488,18 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
     }
+}
+
+fn pairs(values: &[String], flag: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    values
+        .iter()
+        .map(|pair| {
+            let (name, value) = pair
+                .split_once('=')
+                .with_context(|| format!("{flag} takes name=value, not {pair:?}"))?;
+            Ok((name.trim().to_owned(), value.trim().to_owned()))
+        })
+        .collect()
 }
 
 fn signature_path(file: &Path) -> PathBuf {

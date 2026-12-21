@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 pub const SIGNING_KEY: &str = "INNSHIP_SIGNING_KEY";
 pub const CONTENT_SECRET: &str = "INNSHIP_CONTENT_SECRET";
+pub const BACKUP_KEY: &str = "INNSHIP_BACKUP_KEY";
 
 /// A project's `innship.toml`.
 #[derive(Debug, Default, Deserialize)]
@@ -17,7 +18,11 @@ pub struct Config {
     pub name: Option<String>,
     pub context: Option<String>,
     pub public_key: Option<String>,
+    /// The backup public key, which can rotate the signing key.
+    pub backup_key: Option<String>,
     pub storage: Option<String>,
+    /// How long pointers and the index stay trustworthy, like "30d" or "12h".
+    pub lifetime: Option<String>,
     pub url: Option<String>,
     #[serde(default)]
     pub s3: S3,
@@ -25,8 +30,13 @@ pub struct Config {
     pub assets: BTreeMap<String, String>,
     #[serde(default)]
     pub channels: BTreeMap<String, Channel>,
+    #[serde(default)]
+    pub keys: crate::keys::Keys,
     #[serde(skip)]
     pub dir: PathBuf,
+    /// The file this was read from, if any.
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -34,6 +44,9 @@ pub struct Config {
 pub struct Channel {
     #[serde(default)]
     pub private: bool,
+    /// Channels whose releases this one takes too, when they're newer.
+    #[serde(default)]
+    pub includes: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -55,6 +68,15 @@ impl Config {
         let text = std::fs::read_to_string(&path).with_context(|| format!("couldn't read {}", path.display()))?;
         let mut config: Self = toml::from_str(&text).with_context(|| format!("{} isn't valid", path.display()))?;
         config.dir = path.parent().map(Path::to_owned).unwrap_or_default();
+        config.path = Some(path);
+        Ok(config)
+    }
+
+    /// Reads the TOML text of a config that hasn't been written yet, as if it were at `path`.
+    pub fn parse(text: &str, path: &Path) -> Result<Self> {
+        let mut config: Self = toml::from_str(text).with_context(|| format!("{} isn't valid", path.display()))?;
+        config.dir = path.parent().map(Path::to_owned).unwrap_or_default();
+        config.path = Some(path.to_owned());
         Ok(config)
     }
 
@@ -76,17 +98,21 @@ impl Config {
 
     /// The public key from `flag` or innship.toml, given either as base64 or as a path to a file holding it.
     pub fn public_key(&self, flag: Option<&str>) -> Result<Option<PublicKey>> {
-        let Some(value) = flag.or(self.public_key.as_deref()) else {
+        self.key_from(flag.or(self.public_key.as_deref()), flag.is_some())
+    }
+
+    pub fn backup_public_key(&self) -> Result<Option<PublicKey>> {
+        self.key_from(self.backup_key.as_deref(), false)
+    }
+
+    fn key_from(&self, value: Option<&str>, from_flag: bool) -> Result<Option<PublicKey>> {
+        let Some(value) = value else {
             return Ok(None);
         };
         if let Ok(key) = PublicKey::parse(value) {
             return Ok(Some(key));
         }
-        let path = if flag.is_some() {
-            PathBuf::from(value)
-        } else {
-            self.dir.join(value)
-        };
+        let path = if from_flag { PathBuf::from(value) } else { self.dir.join(value) };
         let text = std::fs::read_to_string(&path).with_context(|| format!("couldn't read the public key at {}", path.display()))?;
         Ok(Some(
             PublicKey::parse(&text).with_context(|| format!("{} isn't a public key", path.display()))?,
@@ -106,6 +132,43 @@ impl Config {
             .collect()
     }
 
+    /// For each channel, the channels it includes.
+    pub fn includes(&self) -> BTreeMap<String, Vec<String>> {
+        self.channels
+            .iter()
+            .filter(|(_, c)| !c.includes.is_empty())
+            .map(|(name, c)| (name.clone(), c.includes.clone()))
+            .collect()
+    }
+
+    /// The lifetime in seconds.
+    pub fn lifetime(&self) -> Result<Option<u64>> {
+        let Some(text) = self.lifetime.as_deref() else {
+            return Ok(None);
+        };
+        let lifetime = parse_duration("lifetime", text)?;
+        if lifetime == 0 {
+            bail!("lifetime can't be zero");
+        }
+        Ok(Some(lifetime))
+    }
+
+    /// How long a rotation signed with only the backup key waits before clients trust it, in seconds.
+    pub fn rotation_wait(&self) -> Result<u64> {
+        match self.keys.wait.as_deref() {
+            Some(text) => parse_duration("wait", text),
+            None => Ok(innship_core::ROTATION_WAIT),
+        }
+    }
+
+    /// The backup signing key from the environment.
+    pub fn backup_secret() -> Result<SecretKey> {
+        let text = std::env::var(BACKUP_KEY).ok().filter(|v| !v.trim().is_empty());
+        Ok(SecretKey::parse(
+            &text.with_context(|| format!("set {BACKUP_KEY} to the backup key"))?,
+        )?)
+    }
+
     /// The content secret from the environment, if it's set.
     pub fn content_secret() -> Result<Option<[u8; 32]>> {
         match std::env::var(CONTENT_SECRET).ok().filter(|v| !v.trim().is_empty()) {
@@ -123,10 +186,41 @@ impl Config {
         if let Some(public) = public
             && key.public() != *public
         {
-            bail!("{SIGNING_KEY} doesn't match the public key in innship.toml");
+            bail!("{SIGNING_KEY} isn't the project's current signing key");
         }
         Ok(key)
     }
+}
+
+/// Seconds from text like 30d, 12h or 600.
+pub fn parse_duration(field: &str, text: &str) -> Result<u64> {
+    let text = text.trim();
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()));
+    let number: u64 = number
+        .parse()
+        .with_context(|| format!("{field} {text:?} should look like 3d or 12h"))?;
+    let unit = match unit {
+        "d" => 86_400,
+        "h" => 3_600,
+        "m" => 60,
+        "" | "s" => 1,
+        _ => bail!("{field} {text:?} should look like 3d or 12h"),
+    };
+    Ok(number * unit)
+}
+
+/// Changes `path` in place, keeping its comments and layout. A missing file starts empty.
+pub fn edit(path: &Path, change: impl FnOnce(&mut toml_edit::DocumentMut)) -> Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("couldn't read {}", path.display())),
+    };
+    let mut document: toml_edit::DocumentMut = text.parse().with_context(|| format!("{} isn't valid", path.display()))?;
+    change(&mut document);
+    let temporary = path.with_extension("toml.new");
+    std::fs::write(&temporary, document.to_string()).with_context(|| format!("couldn't write {}", temporary.display()))?;
+    std::fs::rename(&temporary, path).with_context(|| format!("couldn't write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -141,6 +235,7 @@ mod tests {
             context = "app/release/v1\n"
             storage = "s3://bucket/app"
             url = "https://cdn.example.com/app"
+            lifetime = "30d"
             [s3]
             endpoint = "https://example.r2.cloudflarestorage.com"
             region = "auto"
@@ -148,6 +243,8 @@ mod tests {
             macos = "app-macos.dmg"
             [channels.testers-7f3k]
             private = true
+            [channels.beta]
+            includes = ["stable"]
             "#,
         )
         .unwrap();
@@ -155,6 +252,15 @@ mod tests {
         assert_eq!(config.context(Some("x/v1\\n")).unwrap(), b"x/v1\n");
         assert_eq!(config.assets["macos"], "app-macos.dmg");
         assert_eq!(config.private_channels(), ["testers-7f3k"]);
+        assert_eq!(config.includes()["beta"], ["stable"]);
+        assert_eq!(config.lifetime().unwrap(), Some(30 * 86_400));
+        for bad in ["30", "d", "0d", "3w"] {
+            let config = Config {
+                lifetime: Some(bad.into()),
+                ..Config::default()
+            };
+            assert_eq!(config.lifetime().is_ok(), bad == "30", "{bad}");
+        }
         assert!(toml::from_str::<Config>("nmae = 1").is_err());
     }
 }

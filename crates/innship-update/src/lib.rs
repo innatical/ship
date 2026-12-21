@@ -7,23 +7,29 @@
 //!
 //! The app that's replaced is the `.app` bundle on macOS, the AppImage named by `$APPIMAGE` on Linux, and the
 //! executable on Windows.
+//!
+//! Apps that install updates their own way use [`Updater::newest`] and [`Updater::download`] instead, and
+//! [`Updater::releases`] lists every release. Releases can require versions of things the client
+//! [provides](Updater::provides), and the updater picks the newest one it can run.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub use innship_core::content::{content_key, decode_key};
 use innship_core::{
-    Hashing, SIG, channel_key,
+    COSIG, Chain, Freshness, Hashing, INDEX, ROTATION_WAIT, RotationFile, SIG, Trusted, channel_key,
     content::{Decryptor, NONCE_PREFIX},
+    rotation_key, sha256_hex,
 };
-pub use innship_core::{Manifest, PublicKey, STABLE, Version};
+pub use innship_core::{Index, Listed, Manifest, PublicKey, STABLE, Version};
 use ureq::{
     Agent,
     tls::{RootCerts, TlsConfig},
@@ -33,6 +39,8 @@ use ureq::{
 pub const UPDATED: &str = "--updated";
 
 const MANIFEST_LIMIT: u64 = 1 << 20;
+const INDEX_LIMIT: u64 = 16 << 20;
+const ROTATION_CHECK: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub struct Error(String);
@@ -83,6 +91,44 @@ impl fmt::Debug for Keys {
     }
 }
 
+type Filter = dyn Fn(&Manifest) -> bool + Send + Sync;
+
+#[derive(Clone)]
+struct Accept(Arc<Filter>);
+
+impl fmt::Debug for Accept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Accept")
+    }
+}
+
+/// What the updater remembers between runs in its state directory.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Memory {
+    #[serde(default)]
+    seen: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup: Option<String>,
+    /// When each rotation still waiting to take effect was first seen, by the SHA-256 of its file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rotations: BTreeMap<String, u64>,
+    /// The rotation that was waiting to take effect at the last look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<u64>,
+}
+
+/// Where the updater's walk through the rotations ended, and when it last looked for more.
+#[derive(Clone, Debug)]
+struct Trust {
+    chain: Chain,
+    first_seen: BTreeMap<String, u64>,
+    checked: Instant,
+}
+
 /// A newer release, offered by the channel and signed with the pinned key.
 #[derive(Clone, Debug)]
 pub struct Update {
@@ -103,10 +149,33 @@ struct Sealed {
 }
 
 impl Update {
+    /// Where the file is downloaded from.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The file's signed lowercase hex SHA-256, after decryption for a private build.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// The file's signed size in bytes, after decryption for a private build.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     /// The private build id, if this update is one.
     pub fn build(&self) -> Option<&str> {
         self.sealed.as_ref().map(|s| s.build.as_str())
     }
+}
+
+/// A release's own manifest as published, with its signature, for keeping beside downloaded files.
+#[derive(Clone, Debug)]
+pub struct Signed {
+    pub manifest: Manifest,
+    pub bytes: Vec<u8>,
+    pub signature: Vec<u8>,
 }
 
 /// An update downloaded, checked and waiting beside the app, ready to swap in.
@@ -123,6 +192,13 @@ pub struct Updater {
     name: String,
     base: String,
     key: PublicKey,
+    epoch: u64,
+    wait: u64,
+    trust: Arc<Mutex<Option<Trust>>>,
+    backup: Option<PublicKey>,
+    state: Option<PathBuf>,
+    provided: BTreeMap<String, Version>,
+    accept: Option<Accept>,
     context: Vec<u8>,
     channel: String,
     current: Option<Version>,
@@ -150,6 +226,13 @@ impl Updater {
             name: name.into(),
             base: base_url.trim_end_matches('/').into(),
             key,
+            epoch: 0,
+            wait: ROTATION_WAIT,
+            trust: Arc::new(Mutex::new(None)),
+            backup: None,
+            state: None,
+            provided: BTreeMap::new(),
+            accept: None,
             context: context.as_bytes().to_vec(),
             channel: STABLE.into(),
             current: None,
@@ -208,6 +291,297 @@ impl Updater {
         self
     }
 
+    /// Something this client runs on, at a version, for releases that require it.
+    pub fn provides(mut self, name: &str, version: &str) -> Result<Self> {
+        let version = Version::parse(version).ok_or_else(|| Error(format!("{version:?} isn't a version")))?;
+        self.provided.insert(name.into(), version);
+        Ok(self)
+    }
+
+    /// Only releases this returns true for are offered, on top of their requirements.
+    pub fn accept<F>(mut self, filter: F) -> Self
+    where
+        F: Fn(&Manifest) -> bool + Send + Sync + 'static,
+    {
+        self.accept = Some(Accept(Arc::new(filter)));
+        self
+    }
+
+    /// A directory where the updater remembers the newest signing times it has trusted, so it refuses older pointers
+    /// replayed by a mirror or attacker, and the newest key rotation it has followed.
+    pub fn state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state = Some(dir.into());
+        self
+    }
+
+    /// The project's backup public key. Before trusting anything signed, the updater follows the project's key
+    /// rotations to its newest signing key, and stops trusting the keys those rotations retired. A rotation signed
+    /// with both the backup key and the signing key takes effect at once. One signed with only the backup key, as
+    /// after a breach, retires the signing key at once but only trusts the new one after [`Self::rotation_wait`].
+    pub fn backup_key(mut self, public_key: &str) -> Result<Self> {
+        self.backup = Some(PublicKey::parse(public_key).map_err(|e| Error(e.to_string()))?);
+        Ok(self)
+    }
+
+    /// The epoch of the key given to [`Self::new`], as `innship key` prints it. Defaults to 0, the project's first
+    /// key. Rotations up to it are never followed, so a build that pins a newer key can't be moved back to a retired
+    /// one, even without a state directory. The backup key given to [`Self::backup_key`] must be the one current at
+    /// that epoch too.
+    pub fn key_epoch(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
+    }
+
+    /// How long a rotation signed with only the backup key waits before the updater trusts the keys it names, counted
+    /// from when the updater first saw it. Defaults to three days, and should match `wait` in the project's
+    /// innship.toml. Without a state directory the count starts again each time the app starts.
+    pub fn rotation_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait.as_secs();
+        self
+    }
+
+    fn runs(&self, release: &Manifest) -> bool {
+        release.runs_on(&self.provided) && self.accept.as_ref().is_none_or(|accept| (accept.0)(release))
+    }
+
+    fn memory_path(&self) -> Option<PathBuf> {
+        Some(self.state.as_ref()?.join(format!("{}.json", self.name)))
+    }
+
+    fn memory(&self) -> Memory {
+        self.memory_path()
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn remember(&self, change: impl FnOnce(&mut Memory)) -> Result<()> {
+        let Some(path) = self.memory_path() else {
+            return Ok(());
+        };
+        let mut memory = self.memory();
+        change(&mut memory);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let temporary = path.with_extension("json.new");
+        fs::write(&temporary, serde_json::to_vec_pretty(&memory).map_err(|e| Error(e.to_string()))?)?;
+        fs::rename(temporary, path)?;
+        Ok(())
+    }
+
+    /// Fetches `key` and its signature, checks it's signed with the project's current key, and that it's fresh.
+    fn fetch_signed(&self, key: &str, limit: u64) -> Result<(Vec<u8>, Freshness)> {
+        let bytes = self.fetch_limited(key, limit)?;
+        let signature = self.fetch(&format!("{key}{SIG}"))?;
+        if !self.verify(&bytes, &signature)? {
+            return fail(format!("{key} for {} isn't signed with its release key", self.name));
+        }
+        let freshness: Freshness = serde_json::from_slice(&bytes).map_err(|e| Error(format!("{key} isn't readable: {e}")))?;
+        let seen = self.memory().seen.get(key).copied();
+        freshness
+            .check(now(), seen)
+            .map_err(|problem| Error(format!("{key} for {} can't be trusted: {problem}", self.name)))?;
+        Ok((bytes, freshness))
+    }
+
+    fn trust(&self, key: &str, freshness: Freshness) -> Result<()> {
+        let Some(issued) = freshness.issued else {
+            return Ok(());
+        };
+        self.remember(|memory| {
+            let seen = memory.seen.entry(key.into()).or_default();
+            *seen = (*seen).max(issued);
+        })
+    }
+
+    /// Whether `signature` is the project's signature over `data`, with the pinned key or one a rotation moved to.
+    /// It never goes to the network, so it suits checking copies kept on disk. While a rotation is waiting to take
+    /// effect, nothing is.
+    pub fn trusted(&self, data: &[u8], signature: &[u8]) -> bool {
+        let followed = self
+            .trust
+            .lock()
+            .ok()
+            .and_then(|trust| trust.as_ref().map(|t| t.chain.key().cloned()));
+        let key = match followed {
+            Some(key) => key,
+            None if self.memory().pending.is_some() => None,
+            None => self.remembered().map(|trusted| trusted.key).or_else(|| Some(self.key.clone())),
+        };
+        key.is_some_and(|key| key.verify(&self.context, data, signature))
+    }
+
+    /// The pinned keys, or newer ones this updater followed rotations to in an earlier run.
+    fn remembered(&self) -> Option<Trusted> {
+        let backup = self.backup.clone()?;
+        let memory = self.memory();
+        let parse = |key: Option<String>| key.and_then(|key| PublicKey::parse(&key).ok());
+        match (memory.epoch, parse(memory.key), parse(memory.backup)) {
+            (Some(epoch), Some(key), remembered_backup) if epoch > self.epoch => Some(Trusted {
+                key,
+                backup: remembered_backup.unwrap_or(backup),
+                epoch,
+            }),
+            _ => Some(Trusted {
+                key: self.key.clone(),
+                backup,
+                epoch: self.epoch,
+            }),
+        }
+    }
+
+    /// The project's current signing key, after following any rotations published since the last look.
+    fn current_key(&self) -> Result<PublicKey> {
+        let mut trust = self.trust.lock().map_err(|_| Error("the key lock is poisoned".into()))?;
+        let fresh = trust.as_ref().is_some_and(|t| t.checked.elapsed() < ROTATION_CHECK);
+        if !fresh {
+            let Some(start) = trust.as_ref().map(|t| t.chain.trusted.clone()).or_else(|| self.remembered()) else {
+                return Ok(self.key.clone());
+            };
+            let first_seen = trust.as_ref().map(|t| t.first_seen.clone()).unwrap_or_default();
+            *trust = Some(self.follow(start, first_seen)?);
+        }
+        let chain = &trust.as_ref().expect("just followed").chain;
+        match (chain.key(), &chain.pending) {
+            (Some(key), _) => Ok(key.clone()),
+            (None, Some(pending)) => fail(format!(
+                "{}'s signing key was retired by key rotation {}, and the updater trusts its replacement once the \
+                 rotation has waited {} hours",
+                self.name,
+                pending.epoch,
+                self.wait / 3600
+            )),
+            (None, None) => unreachable!("a chain without a pending rotation has a key"),
+        }
+    }
+
+    /// Reads the rotations after the trusted epoch until one is missing, and walks them.
+    fn follow(&self, start: Trusted, mut first_seen: BTreeMap<String, u64>) -> Result<Trust> {
+        let mut files = Vec::new();
+        let mut epoch = start.epoch + 1;
+        while let Some(bytes) = self.fetch_optional(&rotation_key(epoch), INDEX_LIMIT)? {
+            let signature = self
+                .fetch_optional(&format!("{}{SIG}", rotation_key(epoch)), MANIFEST_LIMIT)?
+                .unwrap_or_default();
+            let cosignature = self.fetch_optional(&format!("{}{COSIG}", rotation_key(epoch)), MANIFEST_LIMIT)?;
+            files.push(RotationFile {
+                epoch,
+                bytes,
+                signature,
+                cosignature,
+            });
+            epoch += 1;
+        }
+        let now = now();
+        first_seen.extend(self.memory().rotations);
+        let hashes: BTreeMap<u64, String> = files.iter().map(|f| (f.epoch, sha256_hex(&f.bytes))).collect();
+        for hash in hashes.values() {
+            first_seen.entry(hash.clone()).or_insert(now);
+        }
+        let waited = |rotation: &innship_core::KeyRotation| {
+            let seen = hashes.get(&rotation.epoch).and_then(|hash| first_seen.get(hash)).copied();
+            seen.is_some_and(|seen| now.saturating_sub(seen) >= self.wait)
+        };
+        let chain = start.clone().walk(&self.name, &self.context, &files, waited);
+        first_seen.retain(|hash, _| hashes.iter().any(|(epoch, h)| h == hash && *epoch > chain.trusted.epoch));
+        let moved = chain.trusted.epoch > start.epoch;
+        let pending = chain.pending.as_ref().map(|p| p.epoch);
+        let memory = self.memory();
+        if moved || memory.rotations != first_seen || memory.pending != pending {
+            self.remember(|memory| {
+                if moved {
+                    memory.key = Some(chain.trusted.key.encode());
+                    memory.backup = Some(chain.trusted.backup.encode());
+                    memory.epoch = Some(chain.trusted.epoch);
+                }
+                memory.rotations = first_seen.clone();
+                memory.pending = pending;
+            })?;
+        }
+        Ok(Trust {
+            chain,
+            first_seen,
+            checked: Instant::now(),
+        })
+    }
+
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<bool> {
+        Ok(self.current_key()?.verify(&self.context, data, signature))
+    }
+
+    /// The channel's signed pointer: the release it's on, with the current revocations.
+    pub fn pointer(&self) -> Result<Manifest> {
+        let key = channel_key(&self.channel);
+        let (bytes, freshness) = self.fetch_signed(&key, MANIFEST_LIMIT)?;
+        let manifest = Manifest::parse(&bytes).map_err(Error)?;
+        if manifest.name != self.name || manifest.channel.as_deref() != Some(&self.channel) {
+            return fail(format!(
+                "the pointer is for {} on {}, not {} on {}",
+                manifest.name,
+                manifest.channel.as_deref().unwrap_or("no channel"),
+                self.name,
+                self.channel
+            ));
+        }
+        self.trust(&key, freshness)?;
+        Ok(manifest)
+    }
+
+    /// A public release's own signed manifest, as stored beside its files.
+    pub fn signed(&self, version: &str) -> Result<Signed> {
+        let version = Version::parse(version).ok_or_else(|| Error(format!("{version:?} isn't a version")))?;
+        let key = innship_core::file_key(&version, innship_core::MANIFEST);
+        let bytes = self.fetch(&key)?;
+        let signature = self.fetch(&format!("{key}{SIG}"))?;
+        if !self.verify(&bytes, &signature)? {
+            return fail(format!("{key} for {} isn't signed with its release key", self.name));
+        }
+        let manifest = Manifest::parse(&bytes).map_err(Error)?;
+        if manifest.name != self.name || manifest.parsed_version().ok() != Some(version) {
+            return fail(format!("{key} is for {} {}", manifest.name, manifest.version));
+        }
+        Ok(Signed {
+            manifest,
+            bytes,
+            signature,
+        })
+    }
+
+    /// The signed list of every public release and the channels each has been on.
+    pub fn releases(&self) -> Result<Index> {
+        let (bytes, freshness) = self.fetch_signed(INDEX, INDEX_LIMIT)?;
+        let index = Index::parse(&bytes).map_err(Error)?;
+        if index.name != self.name {
+            return fail(format!("the release list is for {}, not {}", index.name, self.name));
+        }
+        self.trust(INDEX, freshness)?;
+        Ok(index)
+    }
+
+    /// The newest release on the channel that this client can run and should move to, or with no current version,
+    /// the newest it can run at all. With an asset set, only releases that have it count. The channel's pointer is
+    /// used when it qualifies; otherwise the release list is searched.
+    pub fn newest(&self) -> Result<Option<Manifest>> {
+        let has_asset = |release: &Manifest| self.asset.as_ref().is_none_or(|asset| release.files.contains_key(asset));
+        let pointer = self.pointer()?;
+        let pointed = pointer.parsed_version().map_err(Error)?;
+        let wanted = |release: &Manifest| self.runs(release) && has_asset(release);
+        if wanted(&pointer) && !pointer.is_revoked(&pointed) {
+            return Ok(match &self.current {
+                Some(current) if !pointer.offers(current) => None,
+                _ => Some(pointer),
+            });
+        }
+        let index = self.releases()?;
+        let mut picked = index.pick(&self.channel, self.current.as_ref(), wanted).cloned();
+        if let Some(release) = &mut picked {
+            release.channel = Some(self.channel.clone());
+            (release.revoked, release.revoked_below) = index.revocations().fields();
+        }
+        Ok(picked)
+    }
+
     /// What an update replaces, if this copy can update itself.
     pub fn installed(&self) -> Option<PathBuf> {
         if let Some(path) = &self.install {
@@ -228,38 +602,28 @@ impl Updater {
 
     /// The channel's release, if it's signed and this copy should move to it.
     pub fn check(&self) -> Result<Option<Update>> {
-        let (Some(current), Some(asset)) = (&self.current, &self.asset) else {
+        let (Some(_), Some(asset)) = (&self.current, &self.asset) else {
             return Ok(None);
         };
         if self.installed().is_none() {
             return Ok(None);
         }
-        let key = channel_key(&self.channel);
-        let manifest = self.fetch(&key)?;
-        let signature = self.fetch(&format!("{key}{SIG}"))?;
-        if !self.key.verify(&self.context, &manifest, &signature) {
-            return fail(format!("the {} update isn't signed with its release key", self.name));
+        match self.newest()? {
+            Some(release) => self.update(&release, asset).map(Some),
+            None => Ok(None),
         }
-        let manifest = Manifest::parse(&manifest).map_err(Error)?;
-        if manifest.name != self.name || manifest.channel.as_deref() != Some(&self.channel) {
-            return fail(format!(
-                "the update is for {} on {}, not {} on {}",
-                manifest.name,
-                manifest.channel.as_deref().unwrap_or("no channel"),
-                self.name,
-                self.channel
-            ));
-        }
-        if !manifest.offers(current) {
-            return Ok(None);
-        }
-        let Some(file) = manifest.files.get(asset) else {
-            return Ok(None);
-        };
-        let path = manifest
-            .file_path(asset)
-            .ok_or_else(|| Error("the update's version isn't readable".into()))?;
-        let sealed = match (&manifest.build, &file.encrypted) {
+    }
+
+    /// One file of a release, ready for [`Self::download`].
+    pub fn update(&self, release: &Manifest, file_name: &str) -> Result<Update> {
+        let file = release
+            .files
+            .get(file_name)
+            .ok_or_else(|| Error(format!("{} has no {file_name}", release.version)))?;
+        let path = release
+            .file_path(file_name)
+            .ok_or_else(|| Error("the release's version isn't readable".into()))?;
+        let sealed = match (&release.build, &file.encrypted) {
             (Some(build), Some(encrypted)) => Some(Sealed {
                 build: build.clone(),
                 nonce: decode_nonce(&encrypted.nonce)?,
@@ -268,22 +632,42 @@ impl Updater {
             }),
             _ => None,
         };
-        Ok(Some(Update {
+        Ok(Update {
             url: format!("{}/{path}", self.base),
             sha256: file.sha256.to_ascii_lowercase(),
             size: file.size,
-            version: manifest.version.clone(),
+            version: release.version.clone(),
             sealed,
-            manifest,
-        }))
+            manifest: release.clone(),
+        })
+    }
+
+    /// Downloads a release's file to `to`, checked against its signed hash. Nothing is left at `to` if it fails.
+    pub fn download(&self, update: &Update, to: &Path) -> Result<()> {
+        self.download_file(update, to)
     }
 
     fn fetch(&self, key: &str) -> Result<Vec<u8>> {
+        self.fetch_limited(key, MANIFEST_LIMIT)
+    }
+
+    fn fetch_optional(&self, key: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+        let mut response = self.agent.get(format!("{}/{key}", self.base)).call()?;
+        if response.status() == 404 {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return fail(format!("{key} answered {}", response.status()));
+        }
+        Ok(Some(response.body_mut().with_config().limit(limit).read_to_vec()?))
+    }
+
+    fn fetch_limited(&self, key: &str, limit: u64) -> Result<Vec<u8>> {
         let mut response = self.agent.get(format!("{}/{key}", self.base)).call()?;
         if !response.status().is_success() {
             return fail(format!("{key} answered {}", response.status()));
         }
-        Ok(response.body_mut().with_config().limit(MANIFEST_LIMIT).read_to_vec()?)
+        Ok(response.body_mut().with_config().limit(limit).read_to_vec()?)
     }
 
     fn content_key(&self, update: &Update, sealed: &Sealed) -> Result<[u8; 32]> {
@@ -300,7 +684,7 @@ impl Updater {
         (keys.0)(&request).map_err(|e| Error(format!("couldn't get the key for {}: {e}", update.version)))
     }
 
-    fn download(&self, update: &Update, to: &Path) -> Result<()> {
+    fn download_file(&self, update: &Update, to: &Path) -> Result<()> {
         let key = match &update.sealed {
             Some(sealed) => Some(self.content_key(update, sealed)?),
             None => None,
@@ -361,7 +745,7 @@ impl Updater {
         if asset.ends_with(".dmg") || asset.ends_with(".zip") {
             self.stage_app(update, asset, &staged)?;
         } else {
-            self.download(update, &staged)?;
+            self.download_file(update, &staged)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -385,7 +769,7 @@ impl Updater {
         let archive = work.join(asset);
         let unpacked = work.join("unpacked");
         let copied = (|| {
-            self.download(update, &archive)?;
+            self.download_file(update, &archive)?;
             let dmg = asset.ends_with(".dmg");
             if dmg {
                 run(Command::new("hdiutil")
@@ -504,6 +888,10 @@ impl Write for Sink {
             Self::Sealed(w) => w.flush(),
         }
     }
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn decode_nonce(text: &str) -> Result<[u8; NONCE_PREFIX]> {

@@ -20,15 +20,13 @@ cargo install --locked --git https://github.com/innatical/ship innship
 
 ## Set up a project
 
-Make a signing key. The secret key goes to a private file and the public key is printed.
-
 ```sh
-innship keygen --out innship.key --public example-app.pub
+innship init
 ```
 
-Store the contents of `innship.key` as a CI secret named `INNSHIP_SIGNING_KEY`, then delete the file. Commit the public key and pin it in your app.
+`init` makes the project's two keys and puts each where it belongs. The signing key goes wherever CI reads its secrets, such as GitHub Actions secrets or a 1Password vault, without ever touching your disk. The backup key, which can retire a leaked signing key, stays with you, such as in 1Password or the system keychain, and you write it down once. Then `init` writes `innship.toml`, and on GitHub, workflows to re-sign releases and to watch the keys. [docs/keys.md](docs/keys.md) covers every option.
 
-Add a `innship.toml` beside it:
+To do it by hand instead, make each key with `innship keygen --out innship.key --public example-app.pub`, store the signing key as the CI secret `INNSHIP_SIGNING_KEY`, keep the backup key away from CI, and write `innship.toml` yourself:
 
 ```toml
 name = "example-app"
@@ -48,6 +46,16 @@ linux-x86_64 = "example-app-linux-x86_64.AppImage"
 linux-aarch64 = "example-app-linux-aarch64.AppImage"
 ```
 
+Three settings are optional. `lifetime = "30d"` makes channel pointers and the release list expire unless `innship refresh` re-signs them, so a mirror can't keep serving a stale release forever. `backup_key` names the backup public key, which can move the project to a new signing key. A channel can include others, so it also takes their releases when they're newer:
+
+```toml
+lifetime = "30d"
+backup_key = "example-app-backup.pub"
+
+[channels.beta]
+includes = ["stable"]
+```
+
 `context` is mixed into every signature so they only verify for this project. Pick it once and never change it. `public_key` can be the key itself or a path relative to `innship.toml`. `url` is where `storage` is served publicly. When `[assets]` is set, `innship publish` refuses a release that's missing any of them. Without an `[s3]` endpoint, innship uses the standard S3 endpoint for the configured region.
 
 Secrets only come from the environment:
@@ -59,6 +67,9 @@ Secrets only come from the environment:
 | `INNSHIP_S3_ENDPOINT` | Overrides the S3 endpoint in `innship.toml` |
 | `INNSHIP_STORAGE` | Overrides `storage` in `innship.toml` |
 | `INNSHIP_CONTENT_SECRET` | Encrypting private builds and deriving their keys |
+| `INNSHIP_BACKUP_KEY` | The backup key, when `backup = "env"`; on your own machine and never in CI |
+| `INNSHIP_BACKUP_PASSPHRASE` | The passphrase of the backup key file, when `backup = "file"` |
+| `CLOUDFLARE_API_TOKEN` | Replacing R2 credentials and setting the bucket lock, on your own machine |
 | `GH_TOKEN` or `GITHUB_TOKEN` | `--github-release`, through the `gh` command |
 | `INNSHIP_APPLE_CERTIFICATE`, `INNSHIP_APPLE_CERTIFICATE_PASSWORD` | A base64 Developer ID `.p12` and its password |
 | `INNSHIP_APPLE_IDENTITY` | The signing identity, set by `innship macos keychain` |
@@ -72,8 +83,20 @@ innship publish --version v1.2.0 dist/*            # upload, sign, and point sta
 innship publish --version v1.3.0-beta.1 dist/*     # pre-releases go to beta unless --channel says otherwise
 innship promote 1.3.0-beta.1 --to canary           # point another channel at a published release
 innship revoke 1.2.0                               # pull 1.2.0 and move its channels back
+innship revoke --below 1.2.0                       # pull everything older than 1.2.0
 innship status                                     # show channels and versions
+innship refresh                                    # re-sign pointers before they expire
+innship init                                       # make the keys and put each where it belongs
+innship breach --since 2026-12-20T14:30Z           # retire a leaked signing key and what it published
+innship rotate                                     # move to a new signing key on schedule
+innship resign                                     # in CI: re-sign what a rotation kept, with the new key
+innship cosign                                     # in CI: co-sign a drafted rotation with the current key
+innship watch                                      # fail if the keys aren't as innship.toml expects
+innship key --env                                  # the keys a build should pin
+innship backup check                               # make sure the backup key is where it should be
 innship publish --version v2.0.0-rc.1 --channel testers-q7x2 --private dist/*   # an encrypted private build
+innship publish --version v1.4.0 --requires os=14.0.0 --meta protocol=3 dist/*  # signed requirements and details
+innship publish --version v1.4.0 --channel beta --from 0.0.0-dev.81          # a published build under a new version
 
 innship sign file.tar.gz                           # write file.tar.gz.sig
 innship verify file.tar.gz                         # check it
@@ -83,7 +106,9 @@ innship macos sign target/Example.app              # codesign with hardened runt
 innship macos notarize example-app-macos.dmg       # notarize, staple and check
 ```
 
-Clients only move forward, so `publish` and `promote` refuse to move a channel to an older release or a pre-release onto `stable` unless you pass `--force`. Revoking is the way to take a release back: clients on a revoked version move to their channel's release even when it's older. Add `--github-release <tag>` to `publish` to attach the files and signed manifest to a GitHub release too.
+Every change also rewrites `index.json`, a signed list of every public release and the channels it has been on.
+
+Clients only move forward, so `publish` and `promote` refuse to move a channel to an older release or a pre-release onto `stable` unless you pass `--force`. Revoking is the way to take a release back: clients on a revoked version move to their channel's release even when it's older. Add `--github-release <tag>` to `publish` to attach the files and signed manifest to a GitHub release too. The manifest is attached as `<name>-manifest.json`, so several projects can share one GitHub release.
 
 ## GitHub Action
 
@@ -234,7 +259,44 @@ fn update() -> Result<(), innship_update::Error> {
 
 `check` reads the signed pointer for the channel, which is `stable` unless you call `.channel()`. `prepare` downloads the release file for this platform, checks its size and SHA-256 and stages it beside the app. On macOS it takes the `.app` out of a `.dmg` or `.zip` and, when you set `.team()`, checks that it's signed by that Developer ID team. `apply` swaps the update in and starts it with `--updated`, so a single-instance app knows not to hand off to the copy that's quitting. Call `tidy` on start to remove what the last update left behind, since Windows can't delete a running executable.
 
+### Requirements and the release list
+
+A release can require versions of things on the machine with `--requires name=version`, and carry signed details with `--meta name=value`. A client says what it has with `.provides()` and can filter on anything else with `.accept()`. When the channel's release doesn't qualify, the client searches the release list for the newest one on the channel that does, so older machines keep getting the updates they can run:
+
+```rust
+let updater = updater
+    .provides("os", os_version)?
+    .accept(|release| release.meta.get("protocol").and_then(|p| p.as_u64()).is_some_and(|p| (2..=4).contains(&p)));
+```
+
+Apps that install updates their own way call `newest()` for the release, `update()` for one of its files and `download()` to fetch it checked against its signed hash. `releases()` returns the whole list, for example to offer a choice of versions.
+
+Give the updater a state directory with `.state_dir()` and it remembers the newest pointer it has trusted, refusing older ones a mirror or attacker might replay. Give it the backup public key with `.backup_key()` and it follows key rotations, as described below.
+
 The app replaced is the `.app` bundle on macOS, the AppImage named by `$APPIMAGE` on Linux, and the executable on Windows. The default file for each platform is `<name>-macos.dmg`, `<name>-windows-<arch>.exe` or `<name>-linux-<arch>.AppImage`, and `.asset()` picks another. A build without a version never updates, so development builds stay put.
+
+## Keys
+
+The signing key lives in CI, and the backup key lives only with you, so a breach of either alone can't take over the project's updates. If CI leaks the signing key, one command retires it:
+
+```sh
+innship breach --since 2026-12-20T14:30Z
+```
+
+It makes a new signing key and stores it for CI, writes a rotation signed with the backup key that drops every release uploaded since the leak, replaces CI's storage credentials, and has CI re-sign what's left. Clients that know the backup key stop trusting the old key as soon as the rotation is written, and trust the new one after a three-day wait.
+
+That wait is what makes a leaked backup key recoverable too. A rotation signed with only the backup key pauses updates until it has waited, and one co-signed by CI's current signing key replaces it before then. So if the backup key leaks, `innship backup rotate` moves to a new one with CI's co-signature, and whoever has the old one can only pause updates for a while.
+
+Rotations are files under `keys/` that never change, and `innship init` protects that prefix in storage where it can, such as with an R2 bucket lock. `innship watch`, run every hour in CI, fails if a rotation appears that you didn't write. [docs/keys.md](docs/keys.md) covers every provider, backing up the backup key, and what to do when something leaks.
+
+The updater looks for new rotations before it trusts anything signed, and remembers the newest keys in its state directory. Builds should pin the current keys, which `innship key --env` prints:
+
+```rust
+let updater = Updater::new("example-app", URL, env!("INNSHIP_PUBLIC_KEY"), "example-app/v1\n")?
+    .backup_key(env!("INNSHIP_BACKUP_PUBLIC_KEY"))?
+    .key_epoch(env!("INNSHIP_KEY_EPOCH").parse().unwrap())
+    .rotation_wait(Duration::from_secs(env!("INNSHIP_ROTATION_WAIT").parse().unwrap()));
+```
 
 ## License
 

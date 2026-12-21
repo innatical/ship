@@ -14,9 +14,9 @@ pub const MANIFEST: &str = "manifest.json";
 pub const SIG: &str = ".sig";
 
 /// A signed description of one release. Under `<version>/` or `private/<build>/` it has no channel; a channel pointer
-/// is the same manifest with its channel and the current revoked list. A private build has a `build` id and every
-/// file is encrypted.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// is the same manifest with its channel, the current revocations and when it was signed. A private build has a
+/// `build` id and every file is encrypted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema: u32,
     pub name: String,
@@ -26,8 +26,111 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     pub files: BTreeMap<String, FileEntry>,
-    #[serde(default)]
+    /// The oldest version of each named thing this release runs on, such as `{"os": "1.4.0"}`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requires: BTreeMap<String, String>,
+    /// Anything else the app wants signed with the release.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked: Vec<String>,
+    /// Every version below this one is revoked too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_below: Option<String>,
+    #[serde(flatten)]
+    pub freshness: Freshness,
+}
+
+/// When a pointer or index was signed, in Unix seconds, and when clients should stop trusting it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Freshness {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<u64>,
+}
+
+impl Freshness {
+    pub fn new(now: u64, lifetime: Option<u64>) -> Self {
+        Self {
+            issued: Some(now),
+            expires: lifetime.map(|lifetime| now.saturating_add(lifetime)),
+        }
+    }
+
+    /// Fails when this has expired, or when it was signed before `seen`, the newest one a client has trusted.
+    pub fn check(&self, now: u64, seen: Option<u64>) -> Result<(), String> {
+        if let Some(expires) = self.expires
+            && expires <= now
+        {
+            return Err("it has expired; the publisher needs to run innship refresh".into());
+        }
+        if let (Some(seen), Some(issued)) = (seen, self.issued)
+            && issued < seen
+        {
+            return Err("it's older than one already seen, so it may be a replay".into());
+        }
+        if seen.is_some() && self.issued.is_none() {
+            return Err("it has no signing time, but an earlier one did".into());
+        }
+        Ok(())
+    }
+}
+
+/// Which versions are revoked: a list, and optionally everything below a version.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Revoked {
+    pub versions: Vec<Version>,
+    pub below: Option<Version>,
+}
+
+impl Revoked {
+    pub fn contains(&self, version: &Version) -> bool {
+        self.versions.contains(version) || self.below.as_ref().is_some_and(|below| version < below)
+    }
+
+    pub fn add(&mut self, version: Version) {
+        self.versions.push(version);
+        self.versions.sort();
+        self.versions.dedup();
+    }
+
+    pub fn raise_floor(&mut self, below: Version) {
+        if self.below.as_ref().is_none_or(|current| *current < below) {
+            self.below = Some(below);
+        }
+    }
+
+    pub fn merge(&mut self, other: &Revoked) {
+        for version in &other.versions {
+            self.add(version.clone());
+        }
+        if let Some(below) = &other.below {
+            self.raise_floor(below.clone());
+        }
+    }
+
+    pub fn from_fields(revoked: &[String], below: Option<&str>) -> Self {
+        let mut versions: Vec<Version> = revoked.iter().filter_map(|r| Version::parse(r)).collect();
+        versions.sort();
+        versions.dedup();
+        Self {
+            versions,
+            below: below.and_then(Version::parse),
+        }
+    }
+
+    pub fn fields(&self) -> (Vec<String>, Option<String>) {
+        (
+            self.versions.iter().map(Version::to_string).collect(),
+            self.below.as_ref().map(Version::to_string),
+        )
+    }
+}
+
+/// Names in `requires` and `meta` are short lowercase words.
+pub fn valid_key(name: &str) -> bool {
+    valid_channel(name)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +210,11 @@ impl Manifest {
             build: None,
             channel: None,
             files,
+            requires: BTreeMap::new(),
+            meta: BTreeMap::new(),
             revoked: Vec::new(),
+            revoked_below: None,
+            freshness: Freshness::default(),
         }
     }
 
@@ -118,7 +225,36 @@ impl Manifest {
         }
         manifest.parsed_version()?;
         manifest.check_files()?;
+        manifest.check_requires()?;
         Ok(manifest)
+    }
+
+    fn check_requires(&self) -> Result<(), String> {
+        for (name, version) in &self.requires {
+            if !valid_key(name) || Version::parse(version).is_none() {
+                return Err(format!("the manifest requires {name:?} {version:?}"));
+            }
+        }
+        if self.meta.keys().any(|name| !valid_key(name)) {
+            return Err("the manifest's meta names aren't lowercase words".into());
+        }
+        if self.revoked_below.as_deref().is_some_and(|v| Version::parse(v).is_none()) {
+            return Err("the manifest's revoked_below isn't a version".into());
+        }
+        Ok(())
+    }
+
+    /// Whether everything this release requires is provided at a new enough version.
+    pub fn runs_on(&self, provided: &BTreeMap<String, Version>) -> bool {
+        self.requires.iter().all(|(name, needed)| {
+            let needed = Version::parse(needed);
+            provided.get(name).is_some_and(|have| needed.is_some_and(|needed| *have >= needed))
+        })
+    }
+
+    /// The versions this pointer says are revoked.
+    pub fn revocations(&self) -> Revoked {
+        Revoked::from_fields(&self.revoked, self.revoked_below.as_deref())
     }
 
     fn check_files(&self) -> Result<(), String> {
@@ -177,17 +313,28 @@ impl Manifest {
     }
 
     pub fn is_revoked(&self, version: &Version) -> bool {
-        self.revoked.iter().any(|r| Version::parse(r).as_ref() == Some(version))
+        self.revocations().contains(version)
     }
 
-    /// This release as a pointer for `channel`, carrying `revoked`.
-    pub fn for_channel(&self, channel: &str, revoked: &[Version]) -> Self {
-        let mut revoked = revoked.to_vec();
-        revoked.sort();
-        revoked.dedup();
+    /// This release as a pointer for `channel`, carrying the revocations and when it was signed.
+    pub fn for_channel(&self, channel: &str, revoked: &Revoked, freshness: Freshness) -> Self {
+        let (revoked, revoked_below) = revoked.fields();
         Self {
             channel: Some(channel.into()),
-            revoked: revoked.iter().map(Version::to_string).collect(),
+            revoked,
+            revoked_below,
+            freshness,
+            ..self.clone()
+        }
+    }
+
+    /// This release as it's stored under its version: no channel, revocations or signing time.
+    pub fn release(&self) -> Self {
+        Self {
+            channel: None,
+            revoked: Vec::new(),
+            revoked_below: None,
+            freshness: Freshness::default(),
             ..self.clone()
         }
     }
@@ -195,25 +342,28 @@ impl Manifest {
     /// Whether a client running `current` should move to this pointer's release. Clients only move forward, except
     /// off a revoked version, and a release on the stable channel never moves to a pre-release.
     pub fn offers(&self, current: &Version) -> bool {
-        let Ok(target) = self.parsed_version() else {
-            return false;
-        };
-        if self.is_revoked(&target) || target == *current {
-            return false;
-        }
-        if self.is_revoked(current) {
-            return true;
-        }
-        if target < *current {
-            return false;
-        }
-        !(self.channel.as_deref() == Some(STABLE) && target.is_prerelease() && !current.is_prerelease())
+        self.parsed_version()
+            .is_ok_and(|target| offered(&target, self.channel.as_deref(), &self.revocations(), current))
     }
+}
+
+/// Whether a client running `current` on `channel` should move to `target`. See [`Manifest::offers`].
+pub fn offered(target: &Version, channel: Option<&str>, revoked: &Revoked, current: &Version) -> bool {
+    if revoked.contains(target) || target == current {
+        return false;
+    }
+    if revoked.contains(current) {
+        return true;
+    }
+    if target < current {
+        return false;
+    }
+    !(channel == Some(STABLE) && target.is_prerelease() && !current.is_prerelease())
 }
 
 /// The release a channel falls back to when `revoked` is pulled: the newest earlier one that isn't revoked, and
 /// never a pre-release on the stable channel.
-pub fn fallback<'a>(channel: &str, revoked: &Version, published: &'a [Version], all_revoked: &[Version]) -> Option<&'a Version> {
+pub fn fallback<'a>(channel: &str, revoked: &Version, published: &'a [Version], all_revoked: &Revoked) -> Option<&'a Version> {
     published
         .iter()
         .filter(|v| *v < revoked && !all_revoked.contains(v))
@@ -230,17 +380,25 @@ mod tests {
     }
 
     fn pointer(version: &str, channel: &str, revoked: &[&str]) -> Manifest {
-        let revoked: Vec<Version> = revoked.iter().map(|r| v(r)).collect();
-        Manifest::new("app", &v(version), BTreeMap::new()).for_channel(channel, &revoked)
+        let revoked = Revoked {
+            versions: revoked.iter().map(|r| v(r)).collect(),
+            below: None,
+        };
+        Manifest::new("app", &v(version), BTreeMap::new()).for_channel(channel, &revoked, Freshness::default())
     }
 
     #[test]
     fn round_trips_json() {
         let mut files = BTreeMap::new();
         files.insert("app.dmg".into(), FileEntry::public("ab".repeat(32), 3));
-        let manifest = Manifest::new("app", &v("v1.2.3"), files).for_channel("beta", &[v("1.2.0"), v("1.1.0"), v("1.2.0")]);
+        let mut revoked = Revoked::default();
+        for version in ["1.2.0", "1.1.0", "1.2.0"] {
+            revoked.add(v(version));
+        }
+        let manifest = Manifest::new("app", &v("v1.2.3"), files).for_channel("beta", &revoked, Freshness::new(10, Some(5)));
         assert_eq!(manifest.version, "1.2.3");
         assert_eq!(manifest.revoked, ["1.1.0", "1.2.0"]);
+        assert_eq!(manifest.freshness.expires, Some(15));
         assert_eq!(Manifest::parse(&manifest.to_json()).unwrap(), manifest);
         let json: serde_json::Value = serde_json::from_slice(&Manifest::new("app", &v("1.0.0"), BTreeMap::new()).to_json()).unwrap();
         assert!(json.get("channel").is_none());
@@ -284,13 +442,58 @@ mod tests {
     fn falls_back_to_the_newest_earlier_release() {
         let published = [v("1.0.0"), v("1.1.0"), v("1.2.0-beta.1"), v("1.2.0"), v("1.3.0")];
         let pick = |channel: &str, revoking: &str, revoked: &[&str]| {
-            let revoked: Vec<Version> = revoked.iter().map(|r| v(r)).collect();
+            let revoked = Revoked {
+                versions: revoked.iter().map(|r| v(r)).collect(),
+                below: None,
+            };
             fallback(channel, &v(revoking), &published, &revoked).map(Version::to_string)
         };
         assert_eq!(pick(STABLE, "1.2.0", &["1.2.0"]).as_deref(), Some("1.1.0"));
         assert_eq!(pick("beta", "1.2.0", &["1.2.0"]).as_deref(), Some("1.2.0-beta.1"));
         assert_eq!(pick(STABLE, "1.2.0", &["1.2.0", "1.1.0"]).as_deref(), Some("1.0.0"));
         assert_eq!(pick(STABLE, "1.0.0", &["1.0.0"]), None);
+    }
+
+    #[test]
+    fn revokes_everything_below_a_floor() {
+        let mut revoked = Revoked::default();
+        revoked.raise_floor(v("1.2.0"));
+        revoked.raise_floor(v("1.1.0"));
+        assert!(revoked.contains(&v("1.1.9")) && revoked.contains(&v("1.2.0-beta.1")));
+        assert!(!revoked.contains(&v("1.2.0")));
+        let pointer = Manifest::new("app", &v("1.2.0"), BTreeMap::new()).for_channel(STABLE, &revoked, Freshness::default());
+        assert_eq!(pointer.revoked_below.as_deref(), Some("1.2.0"));
+        let parsed = Manifest::parse(&pointer.to_json()).unwrap();
+        assert!(parsed.offers(&v("1.1.0")));
+        assert!(!parsed.offers(&v("1.2.0")));
+    }
+
+    #[test]
+    fn checks_requirements_and_meta() {
+        let mut manifest = Manifest::new("app", &v("1.0.0"), BTreeMap::new());
+        manifest.requires.insert("os".into(), "26.50.0".into());
+        manifest.meta.insert("protocol".into(), serde_json::json!(3));
+        let manifest = Manifest::parse(&manifest.to_json()).unwrap();
+        let provided = |version: &str| BTreeMap::from([("os".to_owned(), v(version))]);
+        assert!(manifest.runs_on(&provided("26.50.0")));
+        assert!(manifest.runs_on(&provided("26.51.2")));
+        assert!(!manifest.runs_on(&provided("26.49.9")));
+        assert!(!manifest.runs_on(&BTreeMap::new()));
+        assert_eq!(manifest.meta["protocol"], 3);
+        let mut bad = manifest.clone();
+        bad.requires.insert("os".into(), "soon".into());
+        assert!(Manifest::parse(&bad.to_json()).is_err());
+    }
+
+    #[test]
+    fn rejects_stale_and_replayed_pointers() {
+        let fresh = Freshness::new(100, Some(50));
+        assert!(fresh.check(120, None).is_ok());
+        assert!(fresh.check(150, None).is_err());
+        assert!(fresh.check(120, Some(100)).is_ok());
+        assert!(fresh.check(120, Some(101)).is_err());
+        assert!(Freshness::default().check(u64::MAX, None).is_ok());
+        assert!(Freshness::default().check(0, Some(1)).is_err());
     }
 
     #[test]

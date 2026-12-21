@@ -2,10 +2,12 @@
 //! channel pointers, ML-DSA-65 keys and the encryption private builds use.
 
 pub mod content;
+mod index;
 mod key;
 mod manifest;
 mod version;
 
+pub use index::*;
 pub use key::{KeyError, PublicKey, SIGNATURE_LEN, SecretKey};
 pub use manifest::*;
 pub use version::Version;
