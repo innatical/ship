@@ -11,11 +11,15 @@ pub const SIGNING_KEY: &str = "INNSHIP_SIGNING_KEY";
 pub const CONTENT_SECRET: &str = "INNSHIP_CONTENT_SECRET";
 pub const BACKUP_KEY: &str = "INNSHIP_BACKUP_KEY";
 
-/// A project's `innship.toml`.
-#[derive(Debug, Default, Deserialize)]
+/// A project's `innship.toml`, or one holding several projects that share its keys.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub name: Option<String>,
+    /// Several projects that share this file's keys and settings. Each is published on its own, under
+    /// `<storage>/<id>`, while key commands act on all of them at once.
+    #[serde(default)]
+    pub projects: BTreeMap<String, ProjectConfig>,
     pub context: Option<String>,
     pub public_key: Option<String>,
     /// The backup public key, which can rotate the signing key.
@@ -37,9 +41,33 @@ pub struct Config {
     /// The file this was read from, if any.
     #[serde(skip)]
     pub path: Option<PathBuf>,
+    /// Which of the file's `[projects]` this is, once one is picked.
+    #[serde(skip)]
+    pub project: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// One of the projects in an innship.toml that holds several. Anything it doesn't set comes from the top of the file.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    /// Defaults to the project's id.
+    pub name: Option<String>,
+    /// Defaults to `<name>/v1\n`.
+    pub context: Option<String>,
+    /// Defaults to `<storage>/<id>`.
+    pub storage: Option<String>,
+    /// Defaults to `<url>/<id>`.
+    pub url: Option<String>,
+    pub lifetime: Option<String>,
+    #[serde(default)]
+    pub assets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub channels: BTreeMap<String, Channel>,
+    /// The newest rotation innship wrote for this project. `innship watch` fails when storage has any other.
+    pub epoch: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Channel {
     #[serde(default)]
@@ -49,7 +77,7 @@ pub struct Channel {
     pub includes: Vec<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S3 {
     pub endpoint: Option<String>,
@@ -78,6 +106,63 @@ impl Config {
         config.dir = path.parent().map(Path::to_owned).unwrap_or_default();
         config.path = Some(path.to_owned());
         Ok(config)
+    }
+
+    /// The project `id` picks, or the only one, as a config of its own. A file without `[projects]` is one project.
+    pub fn select(self, id: Option<&str>) -> Result<Self> {
+        if self.projects.is_empty() {
+            if let Some(id) = id {
+                bail!("innship.toml has no [projects], so there's no project {id:?}");
+            }
+            return Ok(self);
+        }
+        match id {
+            Some(id) => self.resolve(id),
+            None if self.projects.len() == 1 => {
+                let id = self.projects.keys().next().expect("one project").clone();
+                self.resolve(&id)
+            }
+            None => {
+                let ids: Vec<&str> = self.projects.keys().map(String::as_str).collect();
+                bail!("pick a project with --project: {}", ids.join(", "))
+            }
+        }
+    }
+
+    /// Every project in the file, each as a config of its own.
+    pub fn every_project(&self) -> Result<Vec<Self>> {
+        if self.projects.is_empty() {
+            return Ok(vec![self.clone()]);
+        }
+        self.projects.keys().map(|id| self.resolve(id)).collect()
+    }
+
+    fn resolve(&self, id: &str) -> Result<Self> {
+        let Some(project) = self.projects.get(id) else {
+            let ids: Vec<&str> = self.projects.keys().map(String::as_str).collect();
+            bail!("innship.toml has no project {id:?}; it has {}", ids.join(", "));
+        };
+        let under = |base: &Option<String>| base.as_ref().map(|base| format!("{}/{id}", base.trim_end_matches('/')));
+        let name = project.name.clone().unwrap_or_else(|| id.to_owned());
+        let mut assets = self.assets.clone();
+        assets.extend(project.assets.clone());
+        let mut channels = self.channels.clone();
+        channels.extend(project.channels.clone());
+        let mut keys = self.keys.clone();
+        keys.epoch = project.epoch;
+        Ok(Self {
+            context: Some(project.context.clone().unwrap_or_else(|| format!("{name}/v1\n"))),
+            name: Some(name),
+            projects: BTreeMap::new(),
+            storage: project.storage.clone().or_else(|| under(&self.storage)),
+            url: project.url.clone().or_else(|| under(&self.url)),
+            lifetime: project.lifetime.clone().or_else(|| self.lifetime.clone()),
+            assets,
+            channels,
+            keys,
+            project: Some(id.to_owned()),
+            ..self.clone()
+        })
     }
 
     pub fn name(&self) -> Result<&str> {
@@ -262,5 +347,59 @@ mod tests {
             assert_eq!(config.lifetime().is_ok(), bad == "30", "{bad}");
         }
         assert!(toml::from_str::<Config>("nmae = 1").is_err());
+    }
+
+    #[test]
+    fn splits_a_file_into_projects() {
+        let config: Config = toml::from_str(
+            r#"
+            name = "suite"
+            storage = "s3://bucket/suite/"
+            url = "https://cdn.example.com/suite"
+            lifetime = "30d"
+            [assets]
+            linux = "suite-linux"
+            [channels.beta]
+            includes = ["stable"]
+            [projects.app]
+            epoch = 2
+            [projects.app.assets]
+            macos = "app-macos.dmg"
+            [projects.tools]
+            name = "suite-tools"
+            storage = "s3://other/tools"
+            lifetime = "12h"
+            "#,
+        )
+        .unwrap();
+        let app = config.clone().select(Some("app")).unwrap();
+        assert_eq!(app.name().unwrap(), "app");
+        assert_eq!(app.context(None).unwrap(), b"app/v1\n");
+        assert_eq!(app.storage.as_deref(), Some("s3://bucket/suite/app"));
+        assert_eq!(app.url.as_deref(), Some("https://cdn.example.com/suite/app"));
+        assert_eq!(app.lifetime().unwrap(), Some(30 * 86_400));
+        assert_eq!(app.assets.len(), 2);
+        assert_eq!(app.includes()["beta"], ["stable"]);
+        assert_eq!(app.keys.epoch, Some(2));
+        assert_eq!(app.project.as_deref(), Some("app"));
+        let tools = config.clone().select(Some("tools")).unwrap();
+        assert_eq!(tools.context(None).unwrap(), b"suite-tools/v1\n");
+        assert_eq!(tools.storage.as_deref(), Some("s3://other/tools"));
+        assert_eq!(tools.lifetime().unwrap(), Some(12 * 3600));
+        assert_eq!(tools.keys.epoch, None);
+        let every: Vec<_> = config.every_project().unwrap().into_iter().map(|p| p.name.unwrap()).collect();
+        assert_eq!(every, ["app", "suite-tools"]);
+        assert!(
+            config
+                .clone()
+                .select(None)
+                .unwrap_err()
+                .to_string()
+                .contains("--project: app, tools")
+        );
+        assert!(config.select(Some("nope")).is_err());
+        let single = Config::default();
+        assert!(single.clone().select(None).unwrap().project.is_none());
+        assert!(single.select(Some("app")).is_err());
     }
 }

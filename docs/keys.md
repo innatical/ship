@@ -20,6 +20,12 @@ innship init
 
 Every question has a flag, so `init` also runs without a terminal: `innship init --name example-app --secrets github --trigger github --storage-credentials r2 --lock r2 --backup 1password --yes`. Settings a provider needs, such as the 1Password vault, can be written in `innship.toml` beforehand.
 
+If a project already names keys that nothing has been published with yet, `innship init --replace` makes new ones. It refuses once storage holds a release or a rotation.
+
+## Several projects
+
+When one `innship.toml` holds several `[projects]`, as the README describes, they share one signing key and one backup key, and every key command acts on all of them at once. `init` makes one pair of keys, `rotate` and `breach` write a rotation into each project's storage, and CI co-signs and re-signs them all in one job each. `watch`, `status`, `resign` and `cosign` go through each project in turn, and `key` prints the keys they share. Key commands refuse `--project` when they would change keys, so one project can't drift from the rest. The projects must use the same bucket.
+
 ## How rotations are signed
 
 Every rotation is signed with the backup key. What else signs it decides when clients follow it:
@@ -183,7 +189,7 @@ user = "example-app-ci"      # the IAM user CI signs in as
 profile = "admin"
 ```
 
-innship uses the `aws` CLI. It replaces the user's access keys, and adds an inline policy named `innship-protect-keys` that denies the user any write under `keys/`.
+innship uses the `aws` CLI. It replaces the user's access keys, and adds an inline policy named `innship-protect-keys-<name>` that denies the user any write under `keys/`.
 
 ### Your own commands
 
@@ -195,7 +201,7 @@ issue_credentials = "./scripts/new-storage-key.sh"
 revoke_credentials = "./scripts/revoke-storage-keys.sh"
 ```
 
-Every command runs in a shell with `INNSHIP_PROJECT` set. `set_secret` gets the value on stdin and the name in `{name}` and `INNSHIP_SECRET_NAME`. `trigger` runs with the terminal attached and `INNSHIP_TASK` set to `resign` or `cosign`, and should exit once that command has finished in CI, failing if it failed. `issue_credentials` prints `{"access_key_id": "...", "secret_access_key": "..."}`, with the label in `INNSHIP_CREDENTIALS_LABEL`. `revoke_credentials` revokes every credential except `INNSHIP_KEEP_ACCESS_KEY_ID` and prints what it revoked, one per line.
+Every command runs in a shell with `INNSHIP_NAME` set to the `name` in the config. `set_secret` gets the value on stdin and the name in `{name}` and `INNSHIP_SECRET_NAME`. `trigger` runs with the terminal attached and `INNSHIP_TASK` set to `resign` or `cosign`, and should exit once that command has finished in CI, failing if it failed. `issue_credentials` prints `{"access_key_id": "...", "secret_access_key": "..."}`, with the label in `INNSHIP_CREDENTIALS_LABEL`. `revoke_credentials` revokes every credential except `INNSHIP_KEEP_ACCESS_KEY_ID` and prints what it revoked, one per line.
 
 ### Keeping the backup key
 

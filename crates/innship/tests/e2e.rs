@@ -678,3 +678,130 @@ path = "backup.key"
     assert!(!watched && stderr.contains("keys/5.json isn't a rotation"), "{stderr}");
     assert_eq!(updater().check().unwrap().unwrap().version, "1.2.0");
 }
+
+#[cfg(unix)]
+#[test]
+fn manages_the_keys_of_several_projects_in_one_file() {
+    let dir = std::env::temp_dir().join(format!("innship-e2e-group-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("dist")).unwrap();
+    let placeholder = innship_core::SecretKey::from_seed([1; 32]).public().encode();
+    fs::write(dir.join("release.pub"), &placeholder).unwrap();
+    fs::write(dir.join("backup.pub"), &placeholder).unwrap();
+    fs::write(
+        dir.join("innship.toml"),
+        format!(
+            r#"name = "suite"
+public_key = "release.pub"
+backup_key = "backup.pub"
+storage = "file://{}"
+
+[projects.one]
+[projects.two]
+name = "suite-two"
+
+[keys]
+wait = "1h"
+secrets = "command"
+trigger = "command"
+storage_credentials = "none"
+lock = "none"
+backup = "file"
+
+[keys.command]
+set_secret = "mkdir -p secrets && cat > secrets/{{name}}"
+trigger = 'INNSHIP_SIGNING_KEY="$(cat secrets/INNSHIP_SIGNING_KEY)" "$INNSHIP_BIN" "$INNSHIP_TASK"'
+
+[keys.file]
+path = "backup.key"
+"#,
+            dir.join("store").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let signing_key = || fs::read_to_string(dir.join("secrets/INNSHIP_SIGNING_KEY")).unwrap();
+    let innship = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_innship"))
+            .args(args)
+            .current_dir(&dir)
+            .env("INNSHIP_BIN", env!("CARGO_BIN_EXE_innship"))
+            .env("INNSHIP_BACKUP_PASSPHRASE", "correct horse battery staple")
+            .env(
+                "INNSHIP_SIGNING_KEY",
+                fs::read_to_string(dir.join("secrets/INNSHIP_SIGNING_KEY")).unwrap_or_default(),
+            )
+            .env_remove("INNSHIP_STORAGE")
+            .env_remove("INNSHIP_CONFIG")
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr),
+        )
+    };
+    let ok = |args: &[&str]| {
+        let (success, output) = innship(args);
+        assert!(success, "innship {args:?}\n{output}");
+        output
+    };
+    let publish = |project: &str, version: &str| {
+        let path = dir.join("dist").join(format!("{project}-linux-x86_64.AppImage"));
+        fs::write(&path, version).unwrap();
+        ok(&["--project", project, "publish", "--version", version, path.to_str().unwrap()]);
+    };
+
+    let (refused, output) = innship(&["init", "--yes"]);
+    assert!(!refused && output.contains("one: already has a signing key"), "{output}");
+    ok(&["init", "--replace", "--yes"]);
+    let first = innship_core::SecretKey::parse(&signing_key()).unwrap().public().encode();
+    assert_eq!(fs::read_to_string(dir.join("release.pub")).unwrap().trim(), first);
+    assert_ne!(fs::read_to_string(dir.join("backup.pub")).unwrap().trim(), placeholder);
+    let config: toml::Table = fs::read_to_string(dir.join("innship.toml")).unwrap().parse().unwrap();
+    assert_eq!(config["public_key"].as_str(), Some("release.pub"));
+    assert_eq!(config["projects"]["one"]["epoch"].as_integer(), Some(0));
+    let (unpicked, output) = innship(&["publish", "--version", "1.0.0", "x"]);
+    assert!(!unpicked && output.contains("pick a project with --project: one, two"), "{output}");
+    publish("one", "1.0.0");
+    publish("two", "1.0.0");
+    assert!(dir.join("store/one/index.json").exists() && dir.join("store/two/index.json").exists());
+    let (replaced, output) = innship(&["init", "--replace", "--yes"]);
+    assert!(!replaced && output.contains("has published releases"), "{output}");
+
+    let watched = ok(&["watch"]);
+    assert!(
+        watched.contains("ok: one: key epoch 0") && watched.contains("ok: suite-two: key epoch 0"),
+        "{watched}"
+    );
+    let (alone, output) = innship(&["--project", "one", "backup", "rotate", "--yes"]);
+    assert!(!alone && output.contains("change them without --project"), "{output}");
+
+    let output = ok(&["rotate", "--yes"]);
+    assert!(
+        output.contains("CI co-signed rotation 1 of one") && output.contains("CI co-signed rotation 1 of suite-two"),
+        "{output}"
+    );
+    assert!(
+        output.contains("one: re-signed 1 releases") && output.contains("suite-two: re-signed 1 releases"),
+        "{output}"
+    );
+    let second = innship_core::SecretKey::parse(&signing_key()).unwrap().public().encode();
+    assert_ne!(first, second);
+    let env = ok(&["key", "--env"]);
+    assert!(
+        env.contains(&format!("INNSHIP_PUBLIC_KEY={second}")) && env.contains("INNSHIP_KEY_EPOCH=1"),
+        "{env}"
+    );
+    let config: toml::Table = fs::read_to_string(dir.join("innship.toml")).unwrap().parse().unwrap();
+    assert_eq!(config["projects"]["two"]["epoch"].as_integer(), Some(1));
+
+    let output = ok(&["breach", "--since", "2000-01-01", "--yes"]);
+    assert!(
+        output.contains("wrote keys/2.json") && output.contains("suite-two: re-signed 0 releases"),
+        "{output}"
+    );
+    let watched = ok(&["watch"]);
+    assert!(watched.contains("rotation 2 takes effect"), "{watched}");
+    let (resigned, output) = innship(&["resign"]);
+    assert!(resigned && output.contains("one: already re-signed for key epoch 2"), "{output}");
+    let _ = fs::remove_dir_all(&dir);
+}

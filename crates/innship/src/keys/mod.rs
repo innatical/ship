@@ -22,7 +22,7 @@ use serde::Deserialize;
 use crate::config::Config;
 
 /// The `[keys]` section of `innship.toml`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Keys {
     /// Where CI reads its secrets: github, gitlab, 1password, command or manual.
@@ -56,7 +56,7 @@ pub struct Keys {
     pub file: FileKeys,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GithubKeys {
     /// `owner/repo`. Defaults to the repository `gh` finds in the current directory.
@@ -71,7 +71,7 @@ pub struct GithubKeys {
     pub git_ref: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitlabKeys {
     /// `group/project`.
@@ -83,7 +83,7 @@ pub struct GitlabKeys {
     pub git_ref: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OnePasswordKeys {
     /// The vault CI's service account reads. Required for `secrets = "1password"`.
@@ -98,7 +98,7 @@ pub struct OnePasswordKeys {
     pub account: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandKeys {
     /// Sets one CI secret. `{name}` is replaced by the secret's name and the value arrives on stdin.
@@ -111,7 +111,7 @@ pub struct CommandKeys {
     pub revoke_credentials: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct R2Keys {
     /// The Cloudflare account id. The API token comes from CLOUDFLARE_API_TOKEN.
@@ -120,7 +120,7 @@ pub struct R2Keys {
     pub jurisdiction: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AwsKeys {
     /// The IAM user CI signs in as.
@@ -129,7 +129,7 @@ pub struct AwsKeys {
     pub profile: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileKeys {
     /// Where the encrypted backup key is kept. Defaults to ~/.innship/<name>.backup.

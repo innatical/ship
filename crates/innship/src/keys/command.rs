@@ -49,7 +49,7 @@ impl Command {
 
     fn shell(&self, script: &str) -> std::process::Command {
         let mut command = cli::shell(script);
-        command.env("INNSHIP_PROJECT", &self.project);
+        command.env("INNSHIP_NAME", &self.project);
         command
     }
 
@@ -197,7 +197,7 @@ mod tests {
             let dir = temp("set");
             let keys = CommandKeys {
                 set_secret: Some(format!(
-                    "printf '%s %s %s ' {{name}} \"$INNSHIP_SECRET_NAME\" \"$INNSHIP_PROJECT\" > '{0}/out'; cat >> '{0}/out'",
+                    "printf '%s %s %s ' {{name}} \"$INNSHIP_SECRET_NAME\" \"$INNSHIP_NAME\" > '{0}/out'; cat >> '{0}/out'",
                     dir.display()
                 )),
                 ..Default::default()
@@ -223,7 +223,7 @@ mod tests {
                 .to_string();
             assert!(error.starts_with("the trigger command in [keys.command] failed"));
             let keys = CommandKeys {
-                trigger: Some("test \"$INNSHIP_PROJECT\" = app && test \"$INNSHIP_TASK\" = cosign".into()),
+                trigger: Some("test \"$INNSHIP_NAME\" = app && test \"$INNSHIP_TASK\" = cosign".into()),
                 ..Default::default()
             };
             Command::trigger(&keys, &project()).unwrap().run(Task::Cosign).unwrap();

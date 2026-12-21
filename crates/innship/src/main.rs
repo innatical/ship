@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use innship_core::{MANIFEST, PublicKey, SIG, SecretKey};
+use innship_core::{INDEX, MANIFEST, PublicKey, SIG, SecretKey};
 
 use crate::{
     config::Config,
@@ -33,6 +33,9 @@ struct Cli {
     /// Where releases are kept, as s3://bucket/prefix or file:///dir. Overrides storage in innship.toml.
     #[arg(long, global = true, env = "INNSHIP_STORAGE")]
     storage: Option<String>,
+    /// Which of innship.toml's [projects] to act on. Key commands act on all of them without it.
+    #[arg(long, short, global = true, env = "INNSHIP_PROJECT")]
+    project: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -256,10 +259,38 @@ impl Project {
     fn signing_key(&self) -> Result<SecretKey> {
         self.config.signing_key(Some(&self.public))
     }
+
+    /// Whether the release list is already signed with the current key, as it is once `innship resign` has run.
+    fn resigned(&self) -> Result<bool> {
+        Ok(match (self.storage.get(INDEX)?, self.storage.get(&format!("{INDEX}{SIG}"))?) {
+            (Some(index), Some(signature)) => self.public.verify(&self.context, &index, &signature),
+            _ => false,
+        })
+    }
 }
 
 fn run(cli: Cli) -> Result<()> {
     let config = Config::load(cli.config.as_deref())?;
+    let every_project = matches!(
+        cli.command,
+        Commands::Init(_)
+            | Commands::Rotate(_)
+            | Commands::Breach(_)
+            | Commands::Resign
+            | Commands::Cosign
+            | Commands::Backup { .. }
+            | Commands::Watch
+            | Commands::Key(_)
+            | Commands::Status
+            | Commands::Refresh
+            | Commands::Keygen { .. }
+            | Commands::Macos { .. }
+    );
+    let config = if every_project {
+        config
+    } else {
+        config.select(cli.project.as_deref())?
+    };
     match &cli.command {
         Commands::Keygen { out, public, content } => keygen(out.as_deref(), public.as_deref(), *content),
         Commands::ContentKey { build } => {
@@ -268,7 +299,7 @@ fn run(cli: Cli) -> Result<()> {
             let build = if innship_core::valid_build_id(build) && innship_core::Version::parse(build).is_none() {
                 build.clone()
             } else {
-                let project = Project::open(&cli, Config::load(cli.config.as_deref())?)?;
+                let project = Project::open(&cli, config.clone())?;
                 project
                     .releases()
                     .find(build)?
@@ -403,9 +434,18 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Refresh => {
-            let project = Project::open(&cli, config)?;
-            let count = project.releases().refresh(&project.signing_key()?)?;
-            println!("re-signed {count} channel pointers and the index");
+            let scope = manage::Scope::load(&cli, config)?;
+            let group = scope.is_group();
+            for member in scope.members {
+                let project = Project::open(&cli, member)?;
+                let count = project.releases().refresh(&project.signing_key()?)?;
+                let label = if group {
+                    format!("{}: ", project.config.name()?)
+                } else {
+                    String::new()
+                };
+                println!("{label}re-signed {count} channel pointers and the index");
+            }
             Ok(())
         }
         Commands::Init(args) => manage::init(&cli, args),
@@ -415,60 +455,98 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Watch => manage::watch(&cli, config),
         Commands::Key(args) => manage::key(&cli, config, args),
         Commands::Resign => {
-            let project = Project::open(&cli, config)?;
-            let rotation = project
-                .rotations
-                .as_ref()
-                .and_then(|rotations| rotations.last_key_change(&project.first))
-                .context("there's no key rotation to re-sign for")?;
-            let secret = project.signing_key()?;
-            let releases = Releases {
-                kept: Some(&rotation.releases),
-                ..project.releases()
-            };
-            let resigned = releases.resign(rotation, &secret)?;
-            println!("re-signed {} releases for key epoch {}", resigned.releases, rotation.epoch);
-            for version in &resigned.revoked {
-                println!("revoked {version}, which the rotation dropped");
-            }
-            for (channel, to) in &resigned.moved {
-                println!("{channel} is on {to}");
-            }
-            for channel in &resigned.stranded {
-                println!("{channel} has no release the rotation kept, so it gets no updates until you publish to it");
+            let scope = manage::Scope::load(&cli, config)?;
+            let group = scope.is_group();
+            for member in scope.members {
+                let project = Project::open(&cli, member)?;
+                let label = if group {
+                    format!("{}: ", project.config.name()?)
+                } else {
+                    String::new()
+                };
+                let rotation = project
+                    .rotations
+                    .as_ref()
+                    .and_then(|rotations| rotations.last_key_change(&project.first));
+                let Some(rotation) = rotation else {
+                    match group {
+                        true => continue,
+                        false => bail!("there's no key rotation to re-sign for"),
+                    }
+                };
+                if group && project.resigned()? {
+                    println!("{label}already re-signed for key epoch {}", rotation.epoch);
+                    continue;
+                }
+                let secret = project.signing_key()?;
+                let releases = Releases {
+                    kept: Some(&rotation.releases),
+                    ..project.releases()
+                };
+                let resigned = releases.resign(rotation, &secret)?;
+                println!("{label}re-signed {} releases for key epoch {}", resigned.releases, rotation.epoch);
+                for version in &resigned.revoked {
+                    println!("{label}revoked {version}, which the rotation dropped");
+                }
+                for (channel, to) in &resigned.moved {
+                    println!("{label}{channel} is on {to}");
+                }
+                for channel in &resigned.stranded {
+                    println!("{label}{channel} has no release the rotation kept, so it gets no updates until you publish to it");
+                }
             }
             Ok(())
         }
         Commands::Cosign => {
-            let project = Project::open(&cli, config)?;
-            let rotations = project
-                .rotations
-                .as_ref()
-                .context("set backup_key in innship.toml to co-sign rotations")?;
-            let rotation = project.releases().cosign(rotations, &project.config.signing_key(None)?)?;
-            println!(
-                "co-signed rotation {} to the key {}",
-                rotation.epoch,
-                manage::fingerprint(&PublicKey::parse(&rotation.key)?)
-            );
+            let scope = manage::Scope::load(&cli, config)?;
+            let group = scope.is_group();
+            let mut cosigned = 0;
+            for member in scope.members {
+                let project = Project::open(&cli, member)?;
+                let rotations = project
+                    .rotations
+                    .as_ref()
+                    .context("set backup_key in innship.toml to co-sign rotations")?;
+                if group && project.storage.get(&release::draft_key(rotations.next))?.is_none() {
+                    continue;
+                }
+                let rotation = project.releases().cosign(rotations, &project.config.signing_key(None)?)?;
+                println!(
+                    "co-signed rotation {} of {} to the key {}",
+                    rotation.epoch,
+                    rotation.name,
+                    manage::fingerprint(&PublicKey::parse(&rotation.key)?)
+                );
+                cosigned += 1;
+            }
+            if cosigned == 0 {
+                bail!("there's no drafted rotation to co-sign");
+            }
             Ok(())
         }
         Commands::Status => {
-            let project = Project::open(&cli, config)?;
-            print!("{}", project.releases().status()?);
-            if let Some(rotations) = &project.rotations {
-                println!(
-                    "signing key epoch {}: {}",
-                    rotations.trusted.epoch,
-                    manage::fingerprint(&rotations.trusted.key)
-                );
-                if let Some(pending) = &rotations.pending {
+            let scope = manage::Scope::load(&cli, config)?;
+            let group = scope.is_group();
+            for member in scope.members {
+                let project = Project::open(&cli, member)?;
+                if group {
+                    println!("{}", project.config.name()?);
+                }
+                print!("{}", project.releases().status()?);
+                if let Some(rotations) = &project.rotations {
                     println!(
-                        "rotation {} to {} takes effect {}; until then clients trust no signing key",
-                        pending.epoch,
-                        manage::fingerprint(&project.public),
-                        manage::describe_time(rotations.takes_effect().unwrap_or_default())
+                        "signing key epoch {}: {}",
+                        rotations.trusted.epoch,
+                        manage::fingerprint(&rotations.trusted.key)
                     );
+                    if let Some(pending) = &rotations.pending {
+                        println!(
+                            "rotation {} to {} takes effect {}; until then clients trust no signing key",
+                            pending.epoch,
+                            manage::fingerprint(&project.public),
+                            manage::describe_time(rotations.takes_effect().unwrap_or_default())
+                        );
+                    }
                 }
             }
             Ok(())

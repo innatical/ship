@@ -58,6 +58,30 @@ includes = ["stable"]
 
 `context` is mixed into every signature so they only verify for this project. Pick it once and never change it. `public_key` can be the key itself or a path relative to `innship.toml`. `url` is where `storage` is served publicly. When `[assets]` is set, `innship publish` refuses a release that's missing any of them. Without an `[s3]` endpoint, innship uses the standard S3 endpoint for the configured region.
 
+### Several projects in one file
+
+The parts of one product, such as a server, a desktop app and an installer, can live in one `innship.toml` and share its keys and settings. Each table under `[projects]` is a project of its own:
+
+```toml
+name = "example-suite"
+public_key = "example-suite.pub"
+backup_key = "example-suite-backup.pub"
+storage = "s3://releases/example-suite"
+url = "https://downloads.example.com/example-suite"
+lifetime = "30d"
+
+[projects.server]
+name = "example-server"
+
+[projects.installer]
+name = "example-installer"
+
+[projects.installer.assets]
+macos = "example-installer-macos.dmg"
+```
+
+A project is stored under `<storage>/<id>` and served from `<url>/<id>`, unless it sets its own `storage` and `url`. Its `name` defaults to its id and its `context` to `<name>/v1\n`. It can also set its own `lifetime`, and its `[assets]` and `[channels]` add to those at the top of the file. Commands that work on one project, such as `publish`, `promote` and `revoke`, need `--project installer` or `INNSHIP_PROJECT=installer`. `status`, `refresh` and the key commands go through every project unless `--project` picks one.
+
 Secrets only come from the environment:
 
 | Variable | Used for |

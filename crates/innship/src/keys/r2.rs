@@ -12,7 +12,6 @@ const DEFAULT_API: &str = "https://api.cloudflare.com/client/v4";
 const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
 const OBJECT_WRITE: &str = "Workers R2 Storage Bucket Item Write";
 const BUCKET_SCOPE: &str = "com.cloudflare.edge.r2.bucket";
-const RULE_ID: &str = "innship-keys";
 const PER_PAGE: u64 = 50;
 
 pub struct R2 {
@@ -172,6 +171,11 @@ impl R2 {
         format!("r2/buckets/{}/lock", self.bucket)
     }
 
+    /// Each project's rule has its own id, so projects sharing a bucket keep each other's.
+    fn rule_id(&self) -> String {
+        format!("innship-keys-{}", self.project.name)
+    }
+
     fn protects(&self, rule: &Value) -> bool {
         rule["enabled"].as_bool() == Some(true)
             && rule["condition"]["type"].as_str() == Some("Indefinite")
@@ -224,9 +228,10 @@ impl Lock for R2 {
         if rules.iter().any(|rule| self.protects(rule)) {
             return Ok(());
         }
-        rules.retain(|rule| rule["id"].as_str() != Some(RULE_ID));
+        let id = self.rule_id();
+        rules.retain(|rule| rule["id"].as_str() != Some(id.as_str()));
         rules.push(json!({
-            "id": RULE_ID,
+            "id": id,
             "enabled": true,
             "prefix": self.project.keys_prefix(),
             "condition": {"type": "Indefinite"},
@@ -380,7 +385,7 @@ mod tests {
         let existing = json!({"id": "logs", "enabled": true, "prefix": "logs/", "condition": {"type": "Age", "maxAgeSeconds": 60}});
         let (api, log) = serve(vec![
             ok(
-                json!({"rules": [existing.clone(), {"id": "innship-keys", "enabled": false, "prefix": "app/keys/", "condition": {"type": "Indefinite"}}]}),
+                json!({"rules": [existing.clone(), {"id": "innship-keys-example", "enabled": false, "prefix": "app/keys/", "condition": {"type": "Indefinite"}}]}),
             ),
             ok(json!({})),
         ]);
@@ -392,7 +397,7 @@ mod tests {
         let body: Value = serde_json::from_str(&log[1][log[1].find("{\"").unwrap()..]).unwrap();
         assert_eq!(
             body,
-            json!({"rules": [existing, {"id": "innship-keys", "enabled": true, "prefix": "app/keys/", "condition": {"type": "Indefinite"}}]})
+            json!({"rules": [existing, {"id": "innship-keys-example", "enabled": true, "prefix": "app/keys/", "condition": {"type": "Indefinite"}}]})
         );
     }
 

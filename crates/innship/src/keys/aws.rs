@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 
 use super::{AwsKeys, CredentialIssuer, Credentials, Lock, Project, cli};
 
-const POLICY: &str = "innship-protect-keys";
 const DENIED: [&str; 6] = [
     "s3:PutObject",
     "s3:DeleteObject",
@@ -123,8 +122,16 @@ impl CredentialIssuer for Aws {
     }
 }
 
+impl Aws {
+    /// Each project's policy has its own name, so projects sharing a user keep each other's.
+    fn policy(&self) -> String {
+        format!("innship-protect-keys-{}", self.project.name)
+    }
+}
+
 impl Lock for Aws {
     fn ensure(&self) -> Result<()> {
+        let policy = self.policy();
         let document = json!({"Version": "2012-10-17", "Statement": [self.statement()?]}).to_string();
         self.run(&[
             "iam",
@@ -132,7 +139,7 @@ impl Lock for Aws {
             "--user-name",
             &self.user,
             "--policy-name",
-            POLICY,
+            &policy,
             "--policy-document",
             &document,
         ])?;
@@ -140,7 +147,7 @@ impl Lock for Aws {
     }
 
     fn check(&self) -> Result<bool> {
-        let output = match self.run(&["iam", "get-user-policy", "--user-name", &self.user, "--policy-name", POLICY]) {
+        let output = match self.run(&["iam", "get-user-policy", "--user-name", &self.user, "--policy-name", &self.policy()]) {
             Ok(output) => output,
             Err(error) if error.to_string().contains("NoSuchEntity") => return Ok(false),
             Err(error) => return Err(error),
@@ -164,7 +171,7 @@ impl Lock for Aws {
 
     fn describe(&self) -> String {
         let target = self.resource().unwrap_or_else(|_| self.project.keys_prefix());
-        format!("the IAM policy {POLICY} on {}, which denies writes to {target}", self.user)
+        format!("the IAM policy {} on {}, which denies writes to {target}", self.policy(), self.user)
     }
 }
 
@@ -280,7 +287,7 @@ esac"#;
         let (aws, dir) = stub("lock", "if [ \"$2\" = get-user-policy ]; then cat \"$dir/policy\"; fi");
         aws.ensure().unwrap();
         let put = argv(&dir).remove(0);
-        assert!(put.starts_with("iam put-user-policy --user-name ci --policy-name innship-protect-keys --policy-document "));
+        assert!(put.starts_with("iam put-user-policy --user-name ci --policy-name innship-protect-keys-example --policy-document "));
         assert!(put.contains("arn:aws:s3:::releases/app/keys/*"));
 
         let document = json!({"Version": "2012-10-17", "Statement": [aws.statement().unwrap()]}).to_string();
@@ -288,8 +295,8 @@ esac"#;
             .collect::<String>()
             .replace('+', "%20");
         for policy in [
-            json!({"UserName": "ci", "PolicyName": POLICY, "PolicyDocument": encoded}),
-            json!({"UserName": "ci", "PolicyName": POLICY, "PolicyDocument": serde_json::from_str::<Value>(&document).unwrap()}),
+            json!({"UserName": "ci", "PolicyName": "innship-protect-keys-example", "PolicyDocument": encoded}),
+            json!({"UserName": "ci", "PolicyName": "innship-protect-keys-example", "PolicyDocument": serde_json::from_str::<Value>(&document).unwrap()}),
         ] {
             fs::write(dir.join("policy"), policy.to_string()).unwrap();
             assert!(aws.check().unwrap());

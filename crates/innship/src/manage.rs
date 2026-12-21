@@ -1,22 +1,100 @@
-//! The key management commands: setting a project up, rotating its signing key after a breach or on schedule,
-//! looking after the backup key, watching for rotations nobody asked for, and telling builds which keys to pin.
+//! The key management commands: setting a project or several sharing keys up, rotating its signing key after a breach or on
+//! schedule, looking after the backup key, watching for rotations nobody asked for, and telling builds which keys to
+//! pin.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use innship_core::{INDEX, KeyRotation, PublicKey, SCHEMA, SIG, SecretKey, Trusted, rotation_key, sha256_hex};
-
-use crate::keys::{Task, Trigger};
 use toml_edit::{DocumentMut, Item, value};
 
 use crate::{
     Cli, Project,
     config::{self, Config},
-    keys::{self, BackupHolder, Keys, prompt, sheet},
+    keys::{self, BackupHolder, Keys, Task, Trigger, prompt, sheet},
     release::{self, Rotations},
     storage,
 };
+
+/// The projects a key command acts on, and the innship.toml that says where their keys go. A file with `[projects]`
+/// holds several projects that share one signing key and one backup key.
+pub struct Scope {
+    pub config: Config,
+    pub members: Vec<Config>,
+    /// Whether `--project` picked one project out of several, which may only be looked at, not have its keys changed.
+    partial: bool,
+}
+
+impl Scope {
+    pub fn load(cli: &Cli, config: Config) -> Result<Self> {
+        if let Some(id) = &cli.project {
+            let member = config.clone().select(Some(id))?;
+            return Ok(Self {
+                partial: config.projects.len() > 1,
+                members: vec![member],
+                config,
+            });
+        }
+        if config.projects.len() > 1 && cli.storage.is_some() {
+            bail!("--storage can only be used with one project; pick it with --project");
+        }
+        Ok(Self {
+            members: config.every_project()?,
+            config,
+            partial: false,
+        })
+    }
+
+    pub fn is_group(&self) -> bool {
+        self.config.projects.len() > 1
+    }
+
+    /// Refuses to change the keys of one project that shares them, which would leave the others behind.
+    fn owns_keys(&self) -> Result<()> {
+        if self.partial {
+            bail!("the projects in innship.toml share their keys, so change them without --project");
+        }
+        Ok(())
+    }
+
+    /// What the providers that serve every project see: the file's name and the bucket its projects share.
+    fn provider(&self) -> Result<keys::Project> {
+        if self.config.projects.is_empty() {
+            return keys::Project::from_config(&self.config);
+        }
+        let mut bucket = None;
+        for member in &self.members {
+            let project = keys::Project::from_config(member)?;
+            if bucket.is_some() && project.bucket != bucket {
+                bail!("the projects in innship.toml are in different buckets");
+            }
+            bucket = project.bucket;
+        }
+        let name = self
+            .config
+            .name()
+            .context("set name at the top of innship.toml, for the keys its projects share")?;
+        Ok(keys::Project {
+            name: name.to_owned(),
+            bucket,
+            prefix: String::new(),
+            dir: self.config.dir.clone(),
+        })
+    }
+
+    fn open(&self, cli: &Cli) -> Result<Vec<Project>> {
+        self.members.iter().map(|member| Project::open(cli, member.clone())).collect()
+    }
+
+    /// Starts a message about one project, naming it when there are several.
+    fn label(&self, member: &Config) -> String {
+        match self.is_group() {
+            true => format!("{}: ", member.name.as_deref().unwrap_or_default()),
+            false => String::new(),
+        }
+    }
+}
 
 #[derive(Args)]
 pub struct InitArgs {
@@ -41,6 +119,9 @@ pub struct InitArgs {
     /// Where the backup key is kept: 1password, keychain, file or env.
     #[arg(long)]
     backup: Option<String>,
+    /// Makes new keys even though innship.toml has some, as long as nothing has been published with them.
+    #[arg(long)]
+    replace: bool,
     /// Answers yes to every question.
     #[arg(long)]
     yes: bool,
@@ -154,7 +235,7 @@ const BACKUPS: &[(&str, &str)] = &[
     ("env", "you keep it and set INNSHIP_BACKUP_KEY"),
 ];
 
-/// Makes a project's keys and puts each where it belongs, then writes innship.toml.
+/// Makes a project's keys, or a key group's, and puts each where it belongs, then writes innship.toml.
 pub fn init(cli: &Cli, args: &InitArgs) -> Result<()> {
     let path = cli.config.clone().unwrap_or_else(|| PathBuf::from("innship.toml"));
     let existing = if path.exists() {
@@ -162,34 +243,53 @@ pub fn init(cli: &Cli, args: &InitArgs) -> Result<()> {
     } else {
         Config::default()
     };
-    if existing.public_key.is_some() {
-        bail!(
-            "{} already has a signing key; use innship rotate to replace it, or innship backup to look after the backup key",
-            path.display()
-        );
+    let scope = Scope::load(cli, existing.clone())?;
+    scope.owns_keys()?;
+    let group = scope.is_group();
+    for member in &scope.members {
+        if member.public_key.is_none() {
+            continue;
+        }
+        if !args.replace {
+            bail!(
+                "{}already has a signing key; use innship rotate to replace it, innship backup to look after the backup \
+                 key, or --replace if nothing has been published with it",
+                scope.label(member)
+            );
+        }
+        ensure_unpublished(cli, member)?;
     }
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut document: DocumentMut = text.parse().with_context(|| format!("{} isn't valid", path.display()))?;
 
     let name = pick(args.name.as_deref(), existing.name.as_deref(), || {
-        prompt::ask("What's the project called?", None)
+        prompt::ask(
+            if group {
+                "What should the keys these projects share be called?"
+            } else {
+                "What's the project called?"
+            },
+            None,
+        )
     })?;
-    let storage = pick(cli.storage.as_deref(), existing.storage.as_deref(), || {
-        prompt::ask("Where are releases stored, as s3://bucket/prefix or file:///dir?", None)
-    })?;
-    let url = match pick(args.url.as_deref(), existing.url.as_deref(), || match prompt::interactive() {
-        true => prompt::ask("Where is that storage served publicly? Leave it empty if it isn't yet.", Some("")),
-        false => Ok(String::new()),
-    })? {
-        url if url.is_empty() => None,
-        url => Some(url),
-    };
-    let context = existing.context.clone().unwrap_or_else(|| format!("{name}/v1\n"));
     document["name"] = value(&name);
-    document["context"] = value(&context);
-    document["storage"] = value(&storage);
-    if let Some(url) = &url {
-        document["url"] = value(url);
+    if existing.projects.is_empty() {
+        let storage = pick(cli.storage.as_deref(), existing.storage.as_deref(), || {
+            prompt::ask("Where are releases stored, as s3://bucket/prefix or file:///dir?", None)
+        })?;
+        let url = match pick(args.url.as_deref(), existing.url.as_deref(), || match prompt::interactive() {
+            true => prompt::ask("Where is that storage served publicly? Leave it empty if it isn't yet.", Some("")),
+            false => Ok(String::new()),
+        })? {
+            url if url.is_empty() => None,
+            url => Some(url),
+        };
+        let context = existing.context.clone().unwrap_or_else(|| format!("{name}/v1\n"));
+        document["context"] = value(&context);
+        document["storage"] = value(&storage);
+        if let Some(url) = &url {
+            document["url"] = value(url);
+        }
     }
 
     let keys = &existing.keys;
@@ -239,18 +339,33 @@ pub fn init(cli: &Cli, args: &InitArgs) -> Result<()> {
         table(&mut document, &["keys"])[role] = value(choice);
     }
     ask_provider_settings(&mut document)?;
-    document["keys"]["epoch"] = value(0);
+    if existing.projects.is_empty() {
+        document["keys"]["epoch"] = value(0);
+    } else {
+        for id in existing.projects.keys() {
+            table(&mut document, &["projects", id])["epoch"] = value(0);
+        }
+    }
 
     let config = Config::parse(&document.to_string(), &path)?;
-    let keys = &config.keys;
+    let scope = Scope {
+        members: config.every_project()?,
+        config,
+        partial: false,
+    };
+    let keys = &scope.config.keys;
     keys.check_separation()?;
-    let project = keys::Project::from_config(&config)?;
+    let project = scope.provider()?;
     let holder = keys.backup_holder(&project)?;
     let secrets = keys.secret_store(&project)?;
     let issuer = keys.credential_issuer(&project)?;
-    let lock = keys.lock(&project)?;
+    let locks = locks(&scope)?;
 
     eprintln!("Setting up {name}:");
+    if group {
+        let names: Vec<&str> = scope.members.iter().filter_map(|m| m.name.as_deref()).collect();
+        eprintln!("  one signing key and one backup key for {}", names.join(", "));
+    }
     eprintln!("  the backup key goes in {}", holder.describe());
     eprintln!("  the signing key goes in {}", secrets.describe());
     if let Some(issuer) = &issuer {
@@ -259,7 +374,7 @@ pub fn init(cli: &Cli, args: &InitArgs) -> Result<()> {
             issuer.describe()
         );
     }
-    if let Some(lock) = &lock {
+    for (_, lock) in &locks {
         eprintln!("  rotations are protected by {}", lock.describe());
     }
     if !prompt::confirm("Go ahead?", args.yes)? {
@@ -281,16 +396,16 @@ pub fn init(cli: &Cli, args: &InitArgs) -> Result<()> {
         secrets.set(keys::SECRET_ACCESS_KEY, &credentials.secret_access_key)?;
         eprintln!("made storage credentials {} and stored them for CI", credentials.access_key_id);
     }
-    if let Some(lock) = &lock {
+    for (_, lock) in &locks {
         lock.ensure()?;
         eprintln!("protected rotations with {}", lock.describe());
     }
 
-    document["public_key"] = value(signing.public().encode());
-    document["backup_key"] = value(backup.public().encode());
+    set_key(&mut document, &scope.config.dir, "public_key", &signing.public().encode());
+    set_key(&mut document, &scope.config.dir, "backup_key", &backup.public().encode());
     std::fs::write(&path, document.to_string()).with_context(|| format!("couldn't write {}", path.display()))?;
     println!("wrote {}", path.display());
-    for (file, contents) in workflows(&config, &project)? {
+    for (file, contents) in workflows(&scope.config, &project)? {
         if file.exists() {
             eprintln!("left {} as it was", file.display());
             continue;
@@ -302,7 +417,7 @@ pub fn init(cli: &Cli, args: &InitArgs) -> Result<()> {
     if keys.trigger.as_deref() == Some("gitlab") {
         println!(
             "\nAdd this job to .gitlab-ci.yml so innship can start it:\n\n{}",
-            gitlab_job(&config)
+            gitlab_job(&scope.config)
         );
     }
     println!(
@@ -310,6 +425,42 @@ pub fn init(cli: &Cli, args: &InitArgs) -> Result<()> {
         workflow_note(keys)
     );
     Ok(())
+}
+
+/// Refuses to replace the keys of a project that has published anything with them.
+fn ensure_unpublished(cli: &Cli, member: &Config) -> Result<()> {
+    let fetch = fetcher(cli, member)?;
+    if fetch(INDEX)?.is_some() || fetch(&rotation_key(1))?.is_some() {
+        bail!(
+            "{} has published releases or rotations, so its keys can't be replaced; use innship rotate",
+            member.name()?
+        );
+    }
+    Ok(())
+}
+
+/// Sets a public key field, writing the key into the file the field names when it names one.
+fn set_key(document: &mut DocumentMut, dir: &Path, field: &str, key: &str) {
+    if let Some(path) = document.get(field).and_then(Item::as_str)
+        && PublicKey::parse(path.trim()).is_err()
+    {
+        let path = dir.join(path);
+        if std::fs::write(&path, format!("{key}\n")).is_ok() {
+            return;
+        }
+    }
+    document[field] = value(key);
+}
+
+/// The rotation protection for each project in scope, if `lock` is set.
+fn locks(scope: &Scope) -> Result<Vec<(String, Box<dyn keys::Lock>)>> {
+    let mut locks = Vec::new();
+    for member in &scope.members {
+        if let Some(lock) = scope.config.keys.lock(&keys::Project::from_config(member)?)? {
+            locks.push((member.name()?.to_owned(), lock));
+        }
+    }
+    Ok(locks)
 }
 
 /// Moves the project to a new signing key. With `--revoke-since`, `--credentials` and a lock, it's a breach response.
@@ -352,11 +503,11 @@ struct Rotation<'a> {
 }
 
 fn run_rotation(cli: &Cli, config: Config, options: Rotation) -> Result<()> {
-    let project = Project::open(cli, config)?;
-    let rotations = require_rotations(&project)?;
-    let keys = &project.config.keys;
+    let scope = Scope::load(cli, config)?;
+    scope.owns_keys()?;
+    let keys = &scope.config.keys;
     keys.check_separation()?;
-    let provider = keys::Project::from_config(&project.config)?;
+    let provider = scope.provider()?;
     let holder = keys.backup_holder(&provider)?;
     let secrets = keys.secret_store(&provider)?;
     let issuer = if options.credentials {
@@ -364,50 +515,60 @@ fn run_rotation(cli: &Cli, config: Config, options: Rotation) -> Result<()> {
     } else {
         None
     };
-    let lock = keys.lock(&provider)?;
+    let locks = locks(&scope)?;
     let trigger = keys.trigger(&provider)?;
-    if !options.backup_only {
-        check_cosignable(&project.config, rotations)?;
+    let projects = scope.open(cli)?;
+    let backup = holder.load()?;
+    for project in &projects {
+        let rotations = require_rotations(project)?;
+        if !options.backup_only {
+            check_cosignable(&project.config, rotations)?;
+        }
+        check_backup(&backup, holder.as_ref(), rotations)?;
     }
 
-    let backup = load_backup(holder.as_ref(), rotations)?;
     let (new, to) = match options.to {
-        Some(to) => (None, project.config.public_key(Some(to))?.context("name the new public key")?),
+        Some(to) => (None, scope.config.public_key(Some(to))?.context("name the new public key")?),
         None => {
             let key = SecretKey::from_seed(random_seed()?);
             let public = key.public();
             (Some(key), public)
         }
     };
-    let known = rotations.keys(&project.first)?;
-    if to == rotations.trusted.backup {
-        bail!("the new signing key can't be the backup key");
-    }
-    if known.contains(&to) {
-        bail!("that key has signed this project's releases before; make a new one with innship keygen");
-    }
-    warn_skipped(rotations);
-
-    let plan = project.releases().plan_rotation(&to, rotations.next, &known, options.since)?;
-    let rotation = &plan.rotation;
-    eprintln!(
-        "Rotation {} moves {} from key epoch {} to the new key {}.",
-        rotation.epoch,
-        rotation.name,
-        project.epoch,
-        fingerprint(&to)
-    );
-    eprintln!("It keeps {} releases:", rotation.releases.len());
-    for key in rotation.releases.keys() {
-        eprintln!("  {}", release_name(key));
-    }
-    if !plan.dropped.is_empty() {
-        eprintln!("It drops {}, and resign revokes them:", plan.dropped.len());
-        for (key, why) in &plan.dropped {
-            eprintln!("  {}, which {why}", release_name(key));
+    let mut planned = Vec::new();
+    for project in &projects {
+        let rotations = require_rotations(project)?;
+        let known = rotations.keys(&project.first)?;
+        if to == rotations.trusted.backup {
+            bail!("the new signing key can't be the backup key");
         }
+        if known.contains(&to) {
+            bail!("that key has signed this project's releases before; make a new one with innship keygen");
+        }
+        warn_skipped(rotations);
+        let plan = project.releases().plan_rotation(&to, rotations.next, &known, options.since)?;
+        let label = scope.label(&project.config);
+        let rotation = &plan.rotation;
+        eprintln!(
+            "{label}Rotation {} moves {} from key epoch {} to the new key {}.",
+            rotation.epoch,
+            rotation.name,
+            project.epoch,
+            fingerprint(&to)
+        );
+        eprintln!("{label}It keeps {} releases:", rotation.releases.len());
+        for key in rotation.releases.keys() {
+            eprintln!("  {}", release_name(key));
+        }
+        if !plan.dropped.is_empty() {
+            eprintln!("{label}It drops {}, and resign revokes them:", plan.dropped.len());
+            for (key, why) in &plan.dropped {
+                eprintln!("  {}, which {why}", release_name(key));
+            }
+        }
+        describe_pending(rotations);
+        planned.push(plan.rotation);
     }
-    describe_pending(rotations);
     eprintln!("Then:");
     if !options.backup_only {
         eprintln!(
@@ -425,20 +586,26 @@ fn run_rotation(cli: &Cli, config: Config, options: Rotation) -> Result<()> {
             issuer.describe()
         );
     }
-    if options.breach
-        && let Some(lock) = &lock
-    {
-        eprintln!("  rotations are protected by {}", lock.describe());
+    if options.breach {
+        for (_, lock) in &locks {
+            eprintln!("  rotations are protected by {}", lock.describe());
+        }
     }
     match (&trigger, options.resign) {
         (Some(trigger), true) => eprintln!("  innship resign runs through {}", trigger.describe()),
         _ => eprintln!("  you run innship resign in CI"),
     }
+    let wait = projects
+        .iter()
+        .filter_map(|p| p.rotations.as_ref())
+        .map(|r| r.wait)
+        .max()
+        .unwrap_or_default();
     if options.backup_only {
         eprintln!(
             "Only the backup key signs it, so clients stop trusting the old key as soon as it's written, and trust the \
              new one {} later. Until then they get no updates.",
-            describe_wait(rotations.wait)
+            describe_wait(wait)
         );
     } else {
         eprintln!("Clients move to the new key as soon as the rotation is written.");
@@ -448,18 +615,25 @@ fn run_rotation(cli: &Cli, config: Config, options: Rotation) -> Result<()> {
         bail!("nothing was changed");
     }
 
-    let cosignature = match options.backup_only {
-        true => None,
-        false => Some(get_cosignature(&project, rotations, rotation, &backup, trigger.as_deref())?),
+    let pairs: Vec<(&Project, &KeyRotation)> = projects.iter().zip(&planned).collect();
+    let cosignatures = match options.backup_only {
+        true => vec![None; planned.len()],
+        false => get_cosignatures(&pairs, &backup, trigger.as_deref())?
+            .into_iter()
+            .map(Some)
+            .collect(),
     };
     if let Some(new) = &new {
         secrets.set(keys::SIGNING_KEY, &new.encode())?;
         eprintln!("stored the new signing key in {}", secrets.describe());
     }
-    write_rotation(&project, rotation, &backup, cosignature.as_deref())?;
+    for ((project, rotation), cosignature) in pairs.iter().zip(&cosignatures) {
+        write_rotation(project, rotation, &backup, cosignature.as_deref())?;
+    }
 
     if let Some(issuer) = &issuer {
-        let credentials = issuer.issue(&format!("{}epoch {}", provider.credential_prefix(), rotation.epoch))?;
+        let epoch = planned.iter().map(|r| r.epoch).max().unwrap_or_default();
+        let credentials = issuer.issue(&format!("{}epoch {epoch}", provider.credential_prefix()))?;
         secrets.set(keys::ACCESS_KEY_ID, &credentials.access_key_id)?;
         secrets.set(keys::SECRET_ACCESS_KEY, &credentials.secret_access_key)?;
         println!("made storage credentials {} and stored them for CI", credentials.access_key_id);
@@ -467,7 +641,7 @@ fn run_rotation(cli: &Cli, config: Config, options: Rotation) -> Result<()> {
             println!("revoked the storage credentials {revoked}");
         }
     }
-    if let Some(lock) = &lock {
+    for (_, lock) in &locks {
         if options.breach {
             lock.ensure()?;
             println!("rotations are protected by {}", lock.describe());
@@ -491,12 +665,13 @@ fn run_rotation(cli: &Cli, config: Config, options: Rotation) -> Result<()> {
     if options.backup_only {
         println!(
             "Clients trust the new key from {}. Until then they get no updates.",
-            describe_time(unix_now() + rotations.wait)
+            describe_time(unix_now() + wait)
         );
     }
+    let epochs: Vec<String> = planned.iter().map(|r| r.epoch.to_string()).collect();
     println!(
         "\nCommit innship.toml, which now expects key epoch {}. New builds should pin the keys `innship key --env` prints.",
-        rotation.epoch
+        epochs.join(", ")
     );
     if options.breach {
         println!("\nWhat innship can't do for you:");
@@ -545,19 +720,15 @@ fn describe_trigger(trigger: Option<&dyn Trigger>) -> String {
     }
 }
 
-/// Drafts `rotation` signed with the backup key, has CI co-sign it with the trusted signing key, and returns that
-/// co-signature.
-fn get_cosignature(
-    project: &Project,
-    rotations: &Rotations,
-    rotation: &KeyRotation,
-    backup: &SecretKey,
-    trigger: Option<&dyn Trigger>,
-) -> Result<Vec<u8>> {
-    let releases = project.releases();
-    let json = releases.stage_rotation(rotation, backup)?;
-    eprintln!("drafted {}", release::draft_key(rotation.epoch));
-    let cosigned = || releases.cosignature(rotation.epoch, &json, &rotations.trusted.key);
+/// Drafts each rotation signed with the backup key, has CI co-sign them all with the trusted signing key in one job,
+/// and returns the co-signatures.
+fn get_cosignatures(pairs: &[(&Project, &KeyRotation)], backup: &SecretKey, trigger: Option<&dyn Trigger>) -> Result<Vec<Vec<u8>>> {
+    let mut drafts = Vec::new();
+    for (project, rotation) in pairs {
+        let json = project.releases().stage_rotation(rotation, backup)?;
+        eprintln!("drafted {}", release::draft_key(rotation.epoch));
+        drafts.push(json);
+    }
     match trigger {
         Some(trigger) => {
             eprintln!("starting innship cosign through {}", trigger.describe());
@@ -566,16 +737,27 @@ fn get_cosignature(
         None => eprintln!("Run `innship cosign` in CI now. Waiting for its signature..."),
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if trigger.is_some() { 0 } else { 3600 });
+    let mut cosignatures = vec![None; pairs.len()];
     loop {
-        if let Some(cosignature) = cosigned()? {
-            println!("CI co-signed rotation {}", rotation.epoch);
-            return Ok(cosignature);
+        for (((project, rotation), json), cosignature) in pairs.iter().zip(&drafts).zip(cosignatures.iter_mut()) {
+            if cosignature.is_none() {
+                let trusted = &require_rotations(project)?.trusted.key;
+                *cosignature = project.releases().cosignature(rotation.epoch, json, trusted)?;
+            }
+        }
+        if cosignatures.iter().all(Option::is_some) {
+            for (project, rotation) in pairs {
+                println!("CI co-signed rotation {} of {}", rotation.epoch, project.config.name()?);
+            }
+            return Ok(cosignatures.into_iter().flatten().collect());
         }
         if std::time::Instant::now() >= deadline {
+            let (project, rotation) = pairs[cosignatures.iter().position(Option::is_none).expect("one is missing")];
             bail!(
-                "CI didn't co-sign {} with the signing key {}; check that innship cosign ran with it",
-                release::draft_key(rotation.epoch),
-                fingerprint(&rotations.trusted.key)
+                "CI didn't co-sign rotation {} of {} with the signing key {}; check that innship cosign ran with it",
+                rotation.epoch,
+                project.config.name()?,
+                fingerprint(&require_rotations(project)?.trusted.key)
             );
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
@@ -594,7 +776,44 @@ fn write_rotation(project: &Project, rotation: &KeyRotation, backup: &SecretKey,
 
 /// Checks that storage holds exactly the rotations innship.toml expects, and that everything else holds together.
 pub fn watch(cli: &Cli, config: Config) -> Result<()> {
-    let (rotations, context) = read_rotations(cli, &config)?;
+    let scope = Scope::load(cli, config)?;
+    let mut problems = Vec::new();
+    let mut fine = Vec::new();
+    for member in &scope.members {
+        let label = scope.label(member);
+        let lock = match scope.config.keys.lock.as_deref() {
+            Some("r2" | "aws") => match scope.config.keys.lock(&keys::Project::from_config(member)?) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    eprintln!("{label}skipped the lock check: {error:#}");
+                    None
+                }
+            },
+            _ => None,
+        };
+        let (found, ok) = watch_one(cli, member, lock.as_deref())?;
+        problems.extend(found.into_iter().map(|problem| format!("{label}{problem}")));
+        fine.push(format!("{label}{ok}"));
+    }
+    if problems.is_empty() {
+        for line in fine {
+            println!("ok: {line}");
+        }
+        return Ok(());
+    }
+    for problem in &problems {
+        eprintln!("problem: {problem}");
+    }
+    bail!(
+        "{} problem{} with {}'s keys",
+        problems.len(),
+        if problems.len() == 1 { "" } else { "s" },
+        scope.config.name()?
+    )
+}
+
+fn watch_one(cli: &Cli, config: &Config, lock: Option<&dyn keys::Lock>) -> Result<(Vec<String>, String)> {
+    let (rotations, context) = read_rotations(cli, config)?;
     let expected = config.keys.epoch.unwrap_or(0);
     let mut problems = Vec::new();
     for epoch in &rotations.skipped {
@@ -626,42 +845,27 @@ pub fn watch(cli: &Cli, config: Config) -> Result<()> {
         None if latest < expected => problems.push(format!("innship.toml expects rotation {expected}, but storage only has {latest}")),
         None => {}
     }
-    let index = fetcher(cli, &config)?;
+    let index = fetcher(cli, config)?;
     if let (Some((bytes, _)), Some((signature, _))) = (index(INDEX)?, index(&format!("{INDEX}{SIG}"))?)
         && !rotations.target()?.verify(&context, &bytes, &signature)
     {
         problems.push("the release list isn't signed with the current key; run innship resign in CI".into());
     }
-    if matches!(config.keys.lock.as_deref(), Some("r2" | "aws")) {
-        let provider = keys::Project::from_config(&config)?;
-        match config
-            .keys
-            .lock(&provider)
-            .and_then(|lock| lock.map(|lock| lock.check()).transpose())
-        {
-            Ok(Some(false)) => problems.push("rotations aren't protected in storage; run innship breach or set up the lock".into()),
-            Ok(_) => {}
+    if let Some(lock) = lock {
+        match lock.check() {
+            Ok(false) => problems.push("rotations aren't protected in storage; run innship breach or set up the lock".into()),
+            Ok(true) => {}
             Err(error) => eprintln!("skipped the lock check: {error:#}"),
         }
     }
-    if problems.is_empty() {
-        println!("ok: key epoch {latest}, signing key {}", fingerprint(&rotations.target()?));
-        return Ok(());
-    }
-    for problem in &problems {
-        eprintln!("problem: {problem}");
-    }
-    bail!(
-        "{} problem{} with {}'s keys",
-        problems.len(),
-        if problems.len() == 1 { "" } else { "s" },
-        config.name()?
-    )
+    let ok = format!("key epoch {latest}, signing key {}", fingerprint(&rotations.target()?));
+    Ok((problems, ok))
 }
 
 /// Prints the keys a build should pin.
 pub fn key(cli: &Cli, config: Config, args: &KeyArgs) -> Result<()> {
-    let (rotations, _) = read_rotations(cli, &config)?;
+    let scope = Scope::load(cli, config)?;
+    let rotations = shared_rotations(cli, &scope, true)?;
     let trusted = &rotations.trusted;
     if args.env {
         println!("INNSHIP_PUBLIC_KEY={}", trusted.key.encode());
@@ -682,17 +886,38 @@ pub fn key(cli: &Cli, config: Config, args: &KeyArgs) -> Result<()> {
     Ok(())
 }
 
+/// The rotations of every project in scope, which must agree on their keys, and with `epochs`, on their epoch too.
+fn shared_rotations(cli: &Cli, scope: &Scope, epochs: bool) -> Result<Rotations> {
+    let mut shared: Option<Rotations> = None;
+    for member in &scope.members {
+        let (rotations, _) = read_rotations(cli, member)?;
+        if let Some(first) = &shared {
+            let (a, b) = (&first.trusted, &rotations.trusted);
+            if a.key != b.key || a.backup != b.backup || (epochs && a.epoch != b.epoch) {
+                bail!(
+                    "the projects of {} don't share the same keys{}; look at each with innship watch",
+                    scope.config.name()?,
+                    if epochs { " and epoch" } else { "" }
+                );
+            }
+        } else {
+            shared = Some(rotations);
+        }
+    }
+    shared.context("the key group has no projects")
+}
+
 pub fn backup(cli: &Cli, config: Config, command: &Backup) -> Result<()> {
     if let Backup::Rotate { backup_only, yes } = command {
         return rotate_backup(cli, config, *backup_only, *yes);
     }
-    let (rotations, _) = read_rotations(cli, &config)?;
-    let provider = keys::Project::from_config(&config)?;
-    let holder = config.keys.backup_holder(&provider)?;
+    let scope = Scope::load(cli, config)?;
+    let rotations = shared_rotations(cli, &scope, false)?;
+    let holder = scope.config.keys.backup_holder(&scope.provider()?)?;
     match command {
         Backup::Check => {
             load_backup(holder.as_ref(), &rotations)?;
-            println!("the backup key in {} is the project's current one", holder.describe());
+            println!("the backup key in {} is the current one", holder.describe());
         }
         Backup::Sheet => write_down(&load_backup(holder.as_ref(), &rotations)?, holder.as_ref())?,
         Backup::Restore { from_env } => {
@@ -702,7 +927,7 @@ pub fn backup(cli: &Cli, config: Config, command: &Backup) -> Result<()> {
                 sheet::decode(&prompt::hidden("Type the backup key sheet:")?)?
             };
             if key.public() != rotations.trusted.backup {
-                bail!("that isn't the project's current backup key");
+                bail!("that isn't the current backup key");
             }
             holder.store(&key)?;
             println!("stored the backup key in {}", holder.describe());
@@ -713,37 +938,51 @@ pub fn backup(cli: &Cli, config: Config, command: &Backup) -> Result<()> {
 }
 
 fn rotate_backup(cli: &Cli, config: Config, backup_only: bool, yes: bool) -> Result<()> {
-    let project = Project::open(cli, config)?;
-    let rotations = require_rotations(&project)?;
-    let provider = keys::Project::from_config(&project.config)?;
-    let holder = project.config.keys.backup_holder(&provider)?;
-    let trigger = project.config.keys.trigger(&provider)?;
-    if !backup_only {
-        check_cosignable(&project.config, rotations)?;
-    }
-    let old = load_backup(holder.as_ref(), rotations)?;
-    warn_skipped(rotations);
+    let scope = Scope::load(cli, config)?;
+    scope.owns_keys()?;
+    let provider = scope.provider()?;
+    let holder = scope.config.keys.backup_holder(&provider)?;
+    let trigger = scope.config.keys.trigger(&provider)?;
+    let projects = scope.open(cli)?;
+    let old = holder.load()?;
     let new = SecretKey::from_seed(random_seed()?);
-    let rotation = KeyRotation {
-        schema: SCHEMA,
-        name: project.config.name()?.to_owned(),
-        epoch: rotations.next,
-        key: rotations.trusted.key.encode(),
-        issued: unix_now(),
-        releases: Default::default(),
-        backup: Some(new.public().encode()),
-    };
-    eprintln!(
-        "Rotation {} keeps the signing key and moves the project to the new backup key {}, kept in {}.",
-        rotation.epoch,
-        fingerprint(&new.public()),
-        holder.describe()
-    );
-    describe_pending(rotations);
+    let mut planned = Vec::new();
+    for project in &projects {
+        let rotations = require_rotations(project)?;
+        if !backup_only {
+            check_cosignable(&project.config, rotations)?;
+        }
+        check_backup(&old, holder.as_ref(), rotations)?;
+        warn_skipped(rotations);
+        let rotation = KeyRotation {
+            schema: SCHEMA,
+            name: project.config.name()?.to_owned(),
+            epoch: rotations.next,
+            key: rotations.trusted.key.encode(),
+            issued: unix_now(),
+            releases: Default::default(),
+            backup: Some(new.public().encode()),
+        };
+        eprintln!(
+            "{}Rotation {} keeps the signing key and moves to the new backup key {}, kept in {}.",
+            scope.label(&project.config),
+            rotation.epoch,
+            fingerprint(&new.public()),
+            holder.describe()
+        );
+        describe_pending(rotations);
+        planned.push(rotation);
+    }
+    let wait = projects
+        .iter()
+        .filter_map(|p| p.rotations.as_ref())
+        .map(|r| r.wait)
+        .max()
+        .unwrap_or_default();
     if backup_only {
         eprintln!(
             "Only the backup key signs it, so clients get no updates until it takes effect {} later.",
-            describe_wait(rotations.wait)
+            describe_wait(wait)
         );
     } else {
         eprintln!(
@@ -755,23 +994,23 @@ fn rotate_backup(cli: &Cli, config: Config, backup_only: bool, yes: bool) -> Res
     if !prompt::confirm("Go ahead?", yes)? {
         bail!("nothing was changed");
     }
-    let cosignature = match backup_only {
-        true => None,
-        false => Some(get_cosignature(&project, rotations, &rotation, &old, trigger.as_deref())?),
+    let pairs: Vec<(&Project, &KeyRotation)> = projects.iter().zip(&planned).collect();
+    let cosignatures = match backup_only {
+        true => vec![None; planned.len()],
+        false => get_cosignatures(&pairs, &old, trigger.as_deref())?.into_iter().map(Some).collect(),
     };
-    write_rotation(&project, &rotation, &old, cosignature.as_deref())?;
+    for ((project, rotation), cosignature) in pairs.iter().zip(&cosignatures) {
+        write_rotation(project, rotation, &old, cosignature.as_deref())?;
+    }
     if let Err(error) = holder.store(&new) {
         eprintln!("couldn't store the new backup key in {}: {error:#}", holder.describe());
-        eprintln!("Write it down now; it's the project's backup key from here on.");
+        eprintln!("Write it down now; it's the backup key from here on.");
         write_down(&new, holder.as_ref())?;
         return Err(error);
     }
     println!("stored the new backup key in {}", holder.describe());
     write_down(&new, holder.as_ref())?;
-    println!(
-        "\nCommit innship.toml, which now expects key epoch {}. Throw away any copy of the old backup key.",
-        rotation.epoch
-    );
+    println!("\nCommit innship.toml, which now expects the new key epoch. Throw away any copy of the old backup key.");
     Ok(())
 }
 
@@ -846,6 +1085,11 @@ fn fetcher(cli: &Cli, config: &Config) -> Result<Fetch> {
 
 fn load_backup(holder: &dyn BackupHolder, rotations: &Rotations) -> Result<SecretKey> {
     let key = holder.load()?;
+    check_backup(&key, holder, rotations)?;
+    Ok(key)
+}
+
+fn check_backup(key: &SecretKey, holder: &dyn BackupHolder, rotations: &Rotations) -> Result<()> {
     if key.public() != rotations.trusted.backup {
         bail!(
             "the backup key in {} isn't the project's current one (epoch {}); restore it with innship backup restore",
@@ -853,7 +1097,7 @@ fn load_backup(holder: &dyn BackupHolder, rotations: &Rotations) -> Result<Secre
             rotations.trusted.epoch
         );
     }
-    Ok(key)
+    Ok(())
 }
 
 fn warn_skipped(rotations: &Rotations) {
@@ -980,8 +1224,9 @@ fn record_epoch(config: &Config, epoch: u64) -> Result<()> {
         eprintln!("warning: set epoch = {epoch} under [keys] in innship.toml");
         return Ok(());
     };
-    config::edit(path, |document| {
-        table(document, &["keys"])["epoch"] = value(epoch as i64);
+    config::edit(path, |document| match &config.project {
+        Some(id) => table(document, &["projects", id])["epoch"] = value(epoch as i64),
+        None => table(document, &["keys"])["epoch"] = value(epoch as i64),
     })
 }
 
