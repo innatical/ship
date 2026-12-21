@@ -2,30 +2,30 @@
   "secret": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
   "name": "example-app",
   "build": "AAECAwQFBgcICQoLDA0ODw",
-  "key": "0ac0673fbfa80a7bccd84192dd8e3c4485cadd8cca2a83f0270ea8672c5a81aa",
+  "key": "989e9d6ce0cde06874eb61cf4b20e75e17d3acf078eaf3612d2297d5b37d0056",
   "prefix": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2",
   "vectors": [
     {
       "size": 0,
       "sealedSize": 16,
-      "sealedSha256": "eca5fee0806a08cf85c3089571a11cf474cb976db0e902c342bb11325f89fa65",
-      "sealed": "a8b2b2cb05e83428eaaf21ba43cdf3e5"
+      "sealedSha256": "9238f5412a6081ebf90793b5662e06ad9457e1b256489d0bf325f66220a9981a",
+      "sealed": "478bdb937ac6cf9263a34a3ce1f50d82"
     },
     {
       "size": 5,
       "sealedSize": 21,
-      "sealedSha256": "405cbe072ac6ef89e6c09fce8aa718c49a9ab45f1062d7be22f804df287d4a85",
-      "sealed": "39bbdd650799f8f6d6539821d7a70f20c40f7e8bfa"
+      "sealedSha256": "3d7f08c79c30772e42202776cdd122def9ecaee76c2a83db0b776943d6188c12",
+      "sealed": "5bc112168422b5047463588bb64eaccc616788de87"
     },
     {
       "size": 65536,
       "sealedSize": 65552,
-      "sealedSha256": "9128d9a62f6617e3e0283600fdc740de8a866ab1aedffce022958d85e43d2b3c"
+      "sealedSha256": "1aab015283383f9b938e8c3a83528f68f1c8162ed66f0f957fa37f1af0cf4fe8"
     },
     {
       "size": 65539,
       "sealedSize": 65571,
-      "sealedSha256": "b02a0e1011694fa3514672dbcc1419116d8a2f1a229734b1c6ab81c6cf550f20"
+      "sealedSha256": "9cdbefed885a1f9c1efbef4c5206045eadfd2bf6bd12979d6bdb3dc3c26cfd98"
     }
   ]
 }

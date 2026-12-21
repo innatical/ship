@@ -1,6 +1,6 @@
 [package]
 name = "innship"
-description = "ship: sign, publish, promote and revoke releases of self-updating apps, and sign and notarize them for macOS."
+description = "innship: sign, publish, promote and revoke releases of self-updating apps, and sign and notarize them for macOS."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "ship"
+name = "innship"
 path = "src/main.rs"
 
 [dependencies]

@@ -23,13 +23,13 @@ use crate::{
 
 /// Sign, publish, promote and revoke releases of self-updating apps, and sign and notarize them for macOS.
 #[derive(Parser)]
-#[command(name = "ship", version)]
+#[command(name = "innship", version)]
 struct Cli {
-    /// The project's config. Defaults to ship.toml in the current directory.
-    #[arg(long, global = true, env = "SHIP_CONFIG")]
+    /// The project's config. Defaults to innship.toml in the current directory.
+    #[arg(long, global = true, env = "INNSHIP_CONFIG")]
     config: Option<PathBuf>,
-    /// Where releases are kept, as s3://bucket/prefix or file:///dir. Overrides storage in ship.toml.
-    #[arg(long, global = true, env = "SHIP_STORAGE")]
+    /// Where releases are kept, as s3://bucket/prefix or file:///dir. Overrides storage in innship.toml.
+    #[arg(long, global = true, env = "INNSHIP_STORAGE")]
     storage: Option<String>,
     #[command(subcommand)]
     command: Commands,
@@ -39,7 +39,7 @@ struct Cli {
 enum Commands {
     /// Makes a signing key, writes it to a private file and prints its public key.
     Keygen {
-        /// Where the secret goes. Defaults to ship.key, or ship-content.key with --content.
+        /// Where the secret goes. Defaults to innship.key, or innship-content.key with --content.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Also writes the public key here.
@@ -49,16 +49,16 @@ enum Commands {
         #[arg(long)]
         content: bool,
     },
-    /// Prints a private build's content key, derived from SHIP_CONTENT_SECRET, in base64url.
+    /// Prints a private build's content key, derived from INNSHIP_CONTENT_SECRET, in base64url.
     ContentKey {
         /// A private build id, or a version with one private build.
         build: String,
     },
-    /// Writes <file>.sig beside each file, signed with SHIP_SIGNING_KEY.
+    /// Writes <file>.sig beside each file, signed with INNSHIP_SIGNING_KEY.
     Sign {
         #[arg(required = true)]
         files: Vec<PathBuf>,
-        /// The signing context. Defaults to context in ship.toml.
+        /// The signing context. Defaults to context in innship.toml.
         #[arg(long)]
         context: Option<String>,
     },
@@ -68,10 +68,10 @@ enum Commands {
         /// The signature. Defaults to <file>.sig.
         #[arg(long)]
         signature: Option<PathBuf>,
-        /// The signing context. Defaults to context in ship.toml.
+        /// The signing context. Defaults to context in innship.toml.
         #[arg(long)]
         context: Option<String>,
-        /// The public key, in base64 or as a path. Defaults to public_key in ship.toml.
+        /// The public key, in base64 or as a path. Defaults to public_key in innship.toml.
         #[arg(long)]
         public_key: Option<String>,
     },
@@ -89,7 +89,7 @@ enum Commands {
         /// Allows moving a channel backwards or putting a pre-release or private build on stable.
         #[arg(long)]
         force: bool,
-        /// Encrypts the release as a private build. Channels marked private in ship.toml always are.
+        /// Encrypts the release as a private build. Channels marked private in innship.toml always are.
         #[arg(long)]
         private: bool,
         #[arg(required = true)]
@@ -118,12 +118,12 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum Macos {
-    /// Imports the base64 .p12 in SHIP_APPLE_CERTIFICATE into a temporary keychain and prints its identity.
+    /// Imports the base64 .p12 in INNSHIP_APPLE_CERTIFICATE into a temporary keychain and prints its identity.
     Keychain,
     /// Signs an .app, .dmg or executable with hardened runtime and a secure timestamp.
     Sign {
         path: PathBuf,
-        /// Defaults to SHIP_APPLE_IDENTITY, which ship macos keychain sets on GitHub Actions.
+        /// Defaults to INNSHIP_APPLE_IDENTITY, which innship macos keychain sets on GitHub Actions.
         #[arg(long)]
         identity: Option<String>,
         #[arg(long)]
@@ -142,7 +142,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ship: {error:#}");
+            eprintln!("innship: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -162,7 +162,7 @@ impl Project {
             .storage
             .as_deref()
             .or(config.storage.as_deref())
-            .context("set storage in ship.toml or pass --storage")?;
+            .context("set storage in innship.toml or pass --storage")?;
         Ok(Self {
             context: config.context(None)?,
             public: config.require_public_key()?,
@@ -227,7 +227,7 @@ fn run(cli: Cli) -> Result<()> {
             let context = config.context(context.as_deref())?;
             let public = config
                 .public_key(public_key.as_deref())?
-                .context("pass --public-key or set public_key in ship.toml")?;
+                .context("pass --public-key or set public_key in innship.toml")?;
             let sig_path = signature.clone().unwrap_or_else(|| signature_path(file));
             let data = fs::read(file).with_context(|| format!("couldn't read {}", file.display()))?;
             let sig = fs::read(&sig_path).with_context(|| format!("couldn't read {}", sig_path.display()))?;
@@ -260,7 +260,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             let published = releases.publish(&publish, &secret)?;
             if let Some(tag) = github_release {
-                let dir = std::env::temp_dir().join(format!("ship-publish-{}", std::process::id()));
+                let dir = std::env::temp_dir().join(format!("innship-publish-{}", std::process::id()));
                 fs::create_dir_all(&dir)?;
                 let manifest = dir.join(MANIFEST);
                 fs::write(&manifest, &published.manifest)?;
@@ -307,7 +307,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Macos { command } => {
             if !cfg!(target_os = "macos") {
-                bail!("ship macos runs on macOS");
+                bail!("innship macos runs on macOS");
             }
             match command {
                 Macos::Keychain => macos::keychain(),
@@ -329,7 +329,7 @@ fn signature_path(file: &Path) -> PathBuf {
 }
 
 fn keygen(out: Option<&Path>, public: Option<&Path>, content: bool) -> Result<()> {
-    let out = out.unwrap_or(Path::new(if content { "ship-content.key" } else { "ship.key" }));
+    let out = out.unwrap_or(Path::new(if content { "innship-content.key" } else { "innship.key" }));
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     if content {

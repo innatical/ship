@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Installs ship from its GitHub release for this runner, or builds it with cargo when there's no release to use.
+# Installs innship from its GitHub release for this runner, or builds it with cargo when there's no release to use.
 set -euo pipefail
 
 version="${1:-latest}"
 repo="innatical/ship"
 case "${RUNNER_OS:-}-${RUNNER_ARCH:-}" in
-  Linux-X64) asset=ship-linux-x86_64 ;;
-  Linux-ARM64) asset=ship-linux-aarch64 ;;
-  macOS-*) asset=ship-macos-universal ;;
-  Windows-X64) asset=ship-windows-x86_64.exe ;;
+  Linux-X64) asset=innship-linux-x86_64 ;;
+  Linux-ARM64) asset=innship-linux-aarch64 ;;
+  macOS-*) asset=innship-macos-universal ;;
+  Windows-X64) asset=innship-windows-x86_64.exe ;;
   *) asset="" ;;
 esac
 if [ "$version" = latest ]; then
@@ -19,10 +19,10 @@ else
   base="https://github.com/$repo/releases/download/$tag"
 fi
 
-dir="${RUNNER_TEMP:-$(mktemp -d)}/ship-bin"
-exe=ship
+dir="${RUNNER_TEMP:-$(mktemp -d)}/innship-bin"
+exe=innship
 if [ "${RUNNER_OS:-}" = Windows ]; then
-  exe=ship.exe
+  exe=innship.exe
 fi
 mkdir -p "$dir"
 
@@ -43,7 +43,7 @@ if [ -n "$asset" ] && curl -fsSL --retry 3 -o "$dir/$exe" "$base/$asset" && curl
 fi
 
 if [ "$downloaded" = false ]; then
-  echo "No ship release for this runner, so building it with cargo."
+  echo "No innship release for this runner, so building it with cargo."
   root="$dir/cargo"
   if [ -n "$tag" ]; then
     cargo install --locked --git "https://github.com/$repo" --tag "$tag" --root "$root" innship

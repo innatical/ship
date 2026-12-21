@@ -8,7 +8,7 @@ const hex = (bytes) => Buffer.from(bytes).toString("hex");
 const secret = Uint8Array.from({ length: 32 }, (_, i) => i);
 const name = "example-app";
 const build = "AAECAwQFBgcICQoLDA0ODw";
-const info = new TextEncoder().encode(`ship/content/v1\n${name}\n${build}`);
+const info = new TextEncoder().encode(`innship/content/v1\n${name}\n${build}`);
 const key = hkdf(sha256, secret, undefined, info, 32);
 const prefix = Uint8Array.from({ length: 19 }, (_, i) => 0xa0 + i);
 

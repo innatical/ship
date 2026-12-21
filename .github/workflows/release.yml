@@ -17,13 +17,13 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-22.04
-            asset: ship-linux-x86_64
+            asset: innship-linux-x86_64
           - runner: ubuntu-22.04-arm
-            asset: ship-linux-aarch64
+            asset: innship-linux-aarch64
           - runner: macos-latest
-            asset: ship-macos-universal
+            asset: innship-macos-universal
           - runner: windows-latest
-            asset: ship-windows-x86_64.exe
+            asset: innship-windows-x86_64.exe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
@@ -37,14 +37,14 @@ jobs:
       - if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          cargo build --locked --release --bin ship --target aarch64-apple-darwin
-          cargo build --locked --release --bin ship --target x86_64-apple-darwin
+          cargo build --locked --release --bin innship --target aarch64-apple-darwin
+          cargo build --locked --release --bin innship --target x86_64-apple-darwin
           lipo -create -output "${{ matrix.asset }}" \
-            target/aarch64-apple-darwin/release/ship target/x86_64-apple-darwin/release/ship
+            target/aarch64-apple-darwin/release/innship target/x86_64-apple-darwin/release/innship
       - if: runner.os != 'macOS'
         run: |
-          cargo build --locked --release --bin ship
-          cp "target/release/ship$([ "$RUNNER_OS" = Windows ] && echo .exe)" "${{ matrix.asset }}"
+          cargo build --locked --release --bin innship
+          cp "target/release/innship$([ "$RUNNER_OS" = Windows ] && echo .exe)" "${{ matrix.asset }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
@@ -59,7 +59,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ship-*
+          pattern: innship-*
           path: dist
           merge-multiple: true
       - env:
@@ -67,6 +67,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cd dist
-          sha256sum ship-* > SHA256SUMS
+          sha256sum innship-* > SHA256SUMS
           prerelease=$(case "$TAG" in *-*) echo --prerelease ;; esac)
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "ship ${TAG#v}" --generate-notes $prerelease ship-* SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "innship ${TAG#v}" --generate-notes $prerelease innship-* SHA256SUMS

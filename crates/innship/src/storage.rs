@@ -56,7 +56,7 @@ impl Storage {
             .or_else(|| env("AWS_REGION"))
             .or_else(|| env("AWS_DEFAULT_REGION"))
             .unwrap_or_else(|| "us-east-1".into());
-        let endpoint = env("SHIP_S3_ENDPOINT").or_else(|| config.s3.endpoint.clone());
+        let endpoint = env("INNSHIP_S3_ENDPOINT").or_else(|| config.s3.endpoint.clone());
         let style = match (config.s3.path_style, &endpoint) {
             (Some(true), _) | (None, Some(_)) => UrlStyle::Path,
             _ => UrlStyle::VirtualHost,
@@ -70,7 +70,7 @@ impl Storage {
         let agent = Agent::config_builder()
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(30)))
-            .user_agent(concat!("ship/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("innship/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
         Ok(Self::S3(Box::new(S3 {

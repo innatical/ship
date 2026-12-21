@@ -1,4 +1,4 @@
-//! Keeps an app released with `ship` up to date. [`Updater::check`] reads the signed pointer for the app's channel,
+//! Keeps an app released with `innship` up to date. [`Updater::check`] reads the signed pointer for the app's channel,
 //! [`Updater::prepare`] downloads and verifies the update and stages it beside the app, and [`Updater::apply`] swaps it
 //! in and starts it.
 //!
@@ -135,7 +135,7 @@ pub struct Updater {
 }
 
 impl Updater {
-    /// `name` and `context` match the project's `ship.toml`, `base_url` is its public URL and `public_key` its
+    /// `name` and `context` match the project's `innship.toml`, `base_url` is its public URL and `public_key` its
     /// base64 public key.
     pub fn new(name: &str, base_url: &str, public_key: &str, context: &str) -> Result<Self> {
         let key = PublicKey::parse(public_key).map_err(|e| Error(e.to_string()))?;
@@ -464,7 +464,7 @@ impl Staged {
     }
 }
 
-/// The release file `ship` expects for this platform: `<name>-macos.dmg`, `<name>-windows-<arch>.exe` or
+/// The release file `innship` expects for this platform: `<name>-macos.dmg`, `<name>-windows-<arch>.exe` or
 /// `<name>-linux-<arch>.AppImage`, where arch is `x86_64` or `aarch64`.
 pub fn default_asset(name: &str) -> Option<String> {
     let arch = if cfg!(target_arch = "x86_64") {

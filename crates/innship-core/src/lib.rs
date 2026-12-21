@@ -1,4 +1,4 @@
-//! The release format shared by the `ship` CLI and the `innship-update` client: SemVer versions, signed manifests,
+//! The release format shared by the `innship` CLI and the `innship-update` client: SemVer versions, signed manifests,
 //! channel pointers, ML-DSA-65 keys and the encryption private builds use.
 
 pub mod content;

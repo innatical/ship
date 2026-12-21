@@ -1,4 +1,4 @@
-name: ship
+name: innship
 description: Sign, publish, promote and revoke releases of self-updating apps, and sign and notarize them for macOS.
 author: innatical
 branding:
@@ -6,10 +6,10 @@ branding:
   color: purple
 inputs:
   args:
-    description: The arguments to run ship with, such as `publish --version 1.2.3 dist/*`. They're read by bash, so quotes and globs work.
+    description: The arguments to run innship with, such as `publish --version 1.2.3 dist/*`. They're read by bash, so quotes and globs work.
     required: true
   version:
-    description: The ship version to install, such as 0.1.0, or latest.
+    description: The innship version to install, such as 0.1.0, or latest.
     required: false
     default: latest
 runs:
@@ -17,12 +17,12 @@ runs:
   steps:
     - shell: bash
       env:
-        SHIP_INSTALL_VERSION: ${{ inputs.version }}
+        INNSHIP_INSTALL_VERSION: ${{ inputs.version }}
       run: |
-        if ! command -v ship >/dev/null; then
-          bash "$GITHUB_ACTION_PATH/setup/install.sh" "$SHIP_INSTALL_VERSION"
+        if ! command -v innship >/dev/null; then
+          bash "$GITHUB_ACTION_PATH/setup/install.sh" "$INNSHIP_INSTALL_VERSION"
         fi
     - shell: bash
       env:
-        SHIP_ARGS: ${{ inputs.args }}
-      run: eval "ship $SHIP_ARGS"
+        INNSHIP_ARGS: ${{ inputs.args }}
+      run: eval "innship $INNSHIP_ARGS"

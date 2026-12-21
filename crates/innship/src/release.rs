@@ -92,7 +92,7 @@ impl Releases<'_> {
             .get(&format!("{key}{SIG}"))?
             .with_context(|| format!("{key} has no signature"))?;
         if !self.public.verify(self.context, &bytes, &signature) {
-            bail!("{key} isn't signed with the public key in ship.toml");
+            bail!("{key} isn't signed with the public key in innship.toml");
         }
         let manifest = Manifest::parse(&bytes)
             .map_err(anyhow::Error::msg)
@@ -264,7 +264,7 @@ impl Releases<'_> {
         }
         let missing: Vec<_> = publish.required.iter().filter(|name| !files.contains_key(**name)).collect();
         if !missing.is_empty() {
-            bail!("ship.toml's assets aren't all here: missing {missing:?}");
+            bail!("innship.toml's assets aren't all here: missing {missing:?}");
         }
         let channels = self.channels()?;
         let revoked = Self::revoked(&channels);
@@ -327,7 +327,7 @@ impl Releases<'_> {
     fn upload_private(&self, manifest: &mut Manifest, paths: &BTreeMap<String, PathBuf>, content_secret: &[u8; 32]) -> Result<()> {
         let build = random_id()?;
         let key = content::content_key(content_secret, self.name, &build);
-        let work = std::env::temp_dir().join(format!("ship-private-{build}"));
+        let work = std::env::temp_dir().join(format!("innship-private-{build}"));
         std::fs::create_dir_all(&work)?;
         let uploaded = (|| -> Result<()> {
             for (name, path) in paths {
@@ -491,7 +491,7 @@ mod tests {
 
     impl Fixture {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("ship-release-{name}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("innship-release-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("dist")).unwrap();
             let secret = SecretKey::from_seed([9; 32]);

@@ -1,6 +1,6 @@
 # Release format
 
-ship keeps every release under one storage prefix, which is served read-only at the project's public URL. This page describes what's stored there and how clients decide whether to update.
+innship keeps every release under one storage prefix, which is served read-only at the project's public URL. This page describes what's stored there and how clients decide whether to update.
 
 ## Layout
 
@@ -15,7 +15,7 @@ ship keeps every release under one storage prefix, which is served read-only at 
 
 Everything under `<version>/` is immutable and is uploaded with `Cache-Control: public, max-age=31536000, immutable`. Publishing the same version again only succeeds when the files are byte-for-byte the same, so a retried CI run is safe. Channel pointers change, so they're uploaded with `Cache-Control: public, max-age=60`.
 
-`ship publish` uploads the files first, then the version's manifest, and the channel pointer last, so a client never sees a pointer to a release that isn't fully uploaded.
+`innship publish` uploads the files first, then the version's manifest, and the channel pointer last, so a client never sees a pointer to a release that isn't fully uploaded.
 
 The version directory uses the canonical version: no leading `v` and no `+build` metadata. `v1.2.3+abc` is stored as `1.2.3`.
 
@@ -39,7 +39,7 @@ The version directory uses the canonical version: no leading `v` and no `+build`
 
 `schema` is always `1` for this format. Clients refuse any other value.
 
-`name` is the project's name from `ship.toml`. Clients refuse a manifest for a different name.
+`name` is the project's name from `innship.toml`. Clients refuse a manifest for a different name.
 
 `version` is a SemVer version: `MAJOR.MINOR.PATCH` with an optional pre-release, such as `1.3.0-beta.2`. Build metadata is ignored when ordering. A release sorts above its pre-releases, and pre-releases whose last dot-separated part is a number sort by that number, so `beta.10` is newer than `beta.9`.
 
@@ -59,13 +59,13 @@ Each `manifest.json` has a detached signature beside it in `manifest.json.sig`. 
 signature = ML-DSA-65.Sign(secret key, context || manifest bytes)
 ```
 
-The context is a short string from `ship.toml`, such as `example-app/v1\n`. It ties signatures to one project, so a key shared between projects can't move a manifest from one to the other.
+The context is a short string from `innship.toml`, such as `example-app/v1\n`. It ties signatures to one project, so a key shared between projects can't move a manifest from one to the other.
 
-The secret key is the 32-byte ML-DSA key generation seed, written as base64url without padding. The public key is the 1952-byte encoded verifying key, written as standard base64. ship signs with the deterministic variant; clients verify either variant.
+The secret key is the 32-byte ML-DSA key generation seed, written as base64url without padding. The public key is the 1952-byte encoded verifying key, written as standard base64. innship signs with the deterministic variant; clients verify either variant.
 
 ## Channels
 
-A channel is a name such as `stable` or `beta` with a pointer to one release. `ship publish` points the release's channel at it, `ship promote` points another channel at an existing release, and `ship revoke` pulls a release.
+A channel is a name such as `stable` or `beta` with a pointer to one release. `innship publish` points the release's channel at it, `innship promote` points another channel at an existing release, and `innship revoke` pulls a release.
 
 Revoking adds the version to every pointer's revoked list and moves each channel that was on it to the newest earlier release that isn't revoked. The `stable` channel never falls back to a pre-release.
 

@@ -1,10 +1,10 @@
-# ship
+# innship
 
-ship releases desktop apps that update themselves. It signs each release with a post-quantum key, uploads it to S3-compatible storage, and moves release channels forward, sideways or back. It also signs and notarizes macOS apps, so one tool covers a release from the build to the user's machine.
+innship releases desktop apps that update themselves. It signs each release with a post-quantum key, uploads it to S3-compatible storage, and moves release channels forward, sideways or back. It also signs and notarizes macOS apps, so one tool covers a release from the build to the user's machine.
 
 The repository has three crates:
 
-- `innship` is the `ship` command line tool.
+- `innship` is the `innship` command line tool.
 - `innship-update` is the client library an app uses to update itself.
 - `innship-core` holds the release format both of them share.
 
@@ -12,7 +12,7 @@ The release format is described in [docs/manifest.md](docs/manifest.md).
 
 ## Install
 
-Download `ship` for your platform from the [releases](https://github.com/innatical/ship/releases), or build it:
+Download `innship` for your platform from the [releases](https://github.com/innatical/ship/releases), or build it:
 
 ```sh
 cargo install --locked --git https://github.com/innatical/ship innship
@@ -23,12 +23,12 @@ cargo install --locked --git https://github.com/innatical/ship innship
 Make a signing key. The secret key goes to a private file and the public key is printed.
 
 ```sh
-ship keygen --out ship.key --public example-app.pub
+innship keygen --out innship.key --public example-app.pub
 ```
 
-Store the contents of `ship.key` as a CI secret named `SHIP_SIGNING_KEY`, then delete the file. Commit the public key and pin it in your app.
+Store the contents of `innship.key` as a CI secret named `INNSHIP_SIGNING_KEY`, then delete the file. Commit the public key and pin it in your app.
 
-Add a `ship.toml` beside it:
+Add a `innship.toml` beside it:
 
 ```toml
 name = "example-app"
@@ -48,46 +48,46 @@ linux-x86_64 = "example-app-linux-x86_64.AppImage"
 linux-aarch64 = "example-app-linux-aarch64.AppImage"
 ```
 
-`context` is mixed into every signature so they only verify for this project. Pick it once and never change it. `public_key` can be the key itself or a path relative to `ship.toml`. `url` is where `storage` is served publicly. When `[assets]` is set, `ship publish` refuses a release that's missing any of them. Without an `[s3]` endpoint, ship uses the standard S3 endpoint for the configured region.
+`context` is mixed into every signature so they only verify for this project. Pick it once and never change it. `public_key` can be the key itself or a path relative to `innship.toml`. `url` is where `storage` is served publicly. When `[assets]` is set, `innship publish` refuses a release that's missing any of them. Without an `[s3]` endpoint, innship uses the standard S3 endpoint for the configured region.
 
 Secrets only come from the environment:
 
 | Variable | Used for |
 | --- | --- |
-| `SHIP_SIGNING_KEY` | Signing manifests and files |
+| `INNSHIP_SIGNING_KEY` | Signing manifests and files |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | S3 storage |
-| `SHIP_S3_ENDPOINT` | Overrides the S3 endpoint in `ship.toml` |
-| `SHIP_STORAGE` | Overrides `storage` in `ship.toml` |
-| `SHIP_CONTENT_SECRET` | Encrypting private builds and deriving their keys |
+| `INNSHIP_S3_ENDPOINT` | Overrides the S3 endpoint in `innship.toml` |
+| `INNSHIP_STORAGE` | Overrides `storage` in `innship.toml` |
+| `INNSHIP_CONTENT_SECRET` | Encrypting private builds and deriving their keys |
 | `GH_TOKEN` or `GITHUB_TOKEN` | `--github-release`, through the `gh` command |
-| `SHIP_APPLE_CERTIFICATE`, `SHIP_APPLE_CERTIFICATE_PASSWORD` | A base64 Developer ID `.p12` and its password |
-| `SHIP_APPLE_IDENTITY` | The signing identity, set by `ship macos keychain` |
-| `SHIP_APPLE_API_KEY`, `SHIP_APPLE_API_KEY_ID`, `SHIP_APPLE_API_ISSUER` | An App Store Connect API key for notarization, as the `.p8` contents or a path |
-| `SHIP_APPLE_NOTARY_PROFILE` | A notarytool keychain profile, instead of the API key |
+| `INNSHIP_APPLE_CERTIFICATE`, `INNSHIP_APPLE_CERTIFICATE_PASSWORD` | A base64 Developer ID `.p12` and its password |
+| `INNSHIP_APPLE_IDENTITY` | The signing identity, set by `innship macos keychain` |
+| `INNSHIP_APPLE_API_KEY`, `INNSHIP_APPLE_API_KEY_ID`, `INNSHIP_APPLE_API_ISSUER` | An App Store Connect API key for notarization, as the `.p8` contents or a path |
+| `INNSHIP_APPLE_NOTARY_PROFILE` | A notarytool keychain profile, instead of the API key |
 
 ## Commands
 
 ```sh
-ship publish --version v1.2.0 dist/*            # upload, sign, and point stable at 1.2.0
-ship publish --version v1.3.0-beta.1 dist/*     # pre-releases go to beta unless --channel says otherwise
-ship promote 1.3.0-beta.1 --to canary           # point another channel at a published release
-ship revoke 1.2.0                               # pull 1.2.0 and move its channels back
-ship status                                     # show channels and versions
-ship publish --version v2.0.0-rc.1 --channel testers-q7x2 --private dist/*   # an encrypted private build
+innship publish --version v1.2.0 dist/*            # upload, sign, and point stable at 1.2.0
+innship publish --version v1.3.0-beta.1 dist/*     # pre-releases go to beta unless --channel says otherwise
+innship promote 1.3.0-beta.1 --to canary           # point another channel at a published release
+innship revoke 1.2.0                               # pull 1.2.0 and move its channels back
+innship status                                     # show channels and versions
+innship publish --version v2.0.0-rc.1 --channel testers-q7x2 --private dist/*   # an encrypted private build
 
-ship sign file.tar.gz                           # write file.tar.gz.sig
-ship verify file.tar.gz                         # check it
+innship sign file.tar.gz                           # write file.tar.gz.sig
+innship verify file.tar.gz                         # check it
 
-ship macos keychain                             # import the certificate into a temporary keychain
-ship macos sign target/Example.app              # codesign with hardened runtime and a timestamp
-ship macos notarize example-app-macos.dmg       # notarize, staple and check
+innship macos keychain                             # import the certificate into a temporary keychain
+innship macos sign target/Example.app              # codesign with hardened runtime and a timestamp
+innship macos notarize example-app-macos.dmg       # notarize, staple and check
 ```
 
 Clients only move forward, so `publish` and `promote` refuse to move a channel to an older release or a pre-release onto `stable` unless you pass `--force`. Revoking is the way to take a release back: clients on a revoked version move to their channel's release even when it's older. Add `--github-release <tag>` to `publish` to attach the files and signed manifest to a GitHub release too.
 
 ## GitHub Action
 
-The action installs `ship` on the runner and runs it with your arguments, which bash reads, so quotes and globs work.
+The action installs `innship` on the runner and runs it with your arguments, which bash reads, so quotes and globs work.
 
 ```yaml
 - uses: innatical/ship@v0
@@ -95,7 +95,7 @@ The action installs `ship` on the runner and runs it with your arguments, which 
     args: publish --version ${{ github.ref_name }} dist/*
 ```
 
-`version` picks the ship release to install and defaults to `latest`. To install `ship` without running it, use `innatical/ship/setup@v0`.
+`version` picks the innship release to install and defaults to `latest`. To install `innship` without running it, use `innatical/ship/setup@v0`.
 
 ### A complete release workflow
 
@@ -120,20 +120,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: innatical/ship/setup@v0
-      - run: ship macos keychain
+      - run: innship macos keychain
         env:
-          SHIP_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          SHIP_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          INNSHIP_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          INNSHIP_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
       - run: ./scripts/bundle.sh # builds target/Example.app
-      - run: ship macos sign target/Example.app
+      - run: innship macos sign target/Example.app
       - run: |
           hdiutil create -volname Example -srcfolder target/Example.app -ov -format UDZO example-app-macos.dmg
-          ship macos sign example-app-macos.dmg
-      - run: ship macos notarize example-app-macos.dmg
+          innship macos sign example-app-macos.dmg
+      - run: innship macos notarize example-app-macos.dmg
         env:
-          SHIP_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          SHIP_APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          SHIP_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          INNSHIP_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          INNSHIP_APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          INNSHIP_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
       - uses: actions/upload-artifact@v4
         with:
           name: example-app-macos
@@ -182,7 +182,7 @@ jobs:
         with:
           args: publish --version ${{ github.ref_name }} --github-release ${{ github.ref_name }} dist/*
         env:
-          SHIP_SIGNING_KEY: ${{ secrets.SHIP_SIGNING_KEY }}
+          INNSHIP_SIGNING_KEY: ${{ secrets.INNSHIP_SIGNING_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
           GH_TOKEN: ${{ github.token }}
@@ -192,14 +192,14 @@ Build the app with `APP_VERSION` so it knows its own version, for example with `
 
 ## Private releases
 
-A private build is served from the same public storage, but encrypted, so only users your backend approves can install it. `ship publish --private` encrypts every file with a key derived from `SHIP_CONTENT_SECRET` and stores it under an opaque path, and channels marked `private = true` in `ship.toml` are always published this way:
+A private build is served from the same public storage, but encrypted, so only users your backend approves can install it. `innship publish --private` encrypts every file with a key derived from `INNSHIP_CONTENT_SECRET` and stores it under an opaque path, and channels marked `private = true` in `innship.toml` are always published this way:
 
 ```toml
 [channels.testers-q7x2]
 private = true
 ```
 
-Make the secret with `ship keygen --content` and give it to CI and to your backend. The backend decides who may have a build and returns its key, and the app hands the updater a key provider that asks for it:
+Make the secret with `innship keygen --content` and give it to CI and to your backend. The backend decides who may have a build and returns its key, and the app hands the updater a key provider that asks for it:
 
 ```rust
 let updater = updater.channel("testers-q7x2").key_provider(|request| {

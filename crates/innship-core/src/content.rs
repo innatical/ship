@@ -9,7 +9,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 
 /// The encryption scheme private builds use.
-pub const SCHEME: &str = "ship-stream-v1";
+pub const SCHEME: &str = "innship-stream-v1";
 /// Plaintext bytes in every chunk but the last.
 pub const CHUNK: usize = 64 * 1024;
 /// Bytes the AEAD adds to each chunk.
@@ -17,7 +17,7 @@ pub const TAG: usize = 16;
 /// Random bytes at the start of every chunk's nonce, one set per file.
 pub const NONCE_PREFIX: usize = 19;
 /// The start of the HKDF info for content keys.
-pub const CONTENT_INFO: &[u8] = b"ship/content/v1\n";
+pub const CONTENT_INFO: &[u8] = b"innship/content/v1\n";
 
 /// Reads a 32-byte secret or key written as base64url without padding.
 pub fn decode_key(text: &str) -> Option<[u8; 32]> {
@@ -31,7 +31,7 @@ pub fn encode_key(key: &[u8; 32]) -> String {
 }
 
 /// The content key for a private build: HKDF-SHA256 with `secret` as the input key material, no salt, and
-/// `"ship/content/v1\n" || name || "\n" || build` as the info.
+/// `"innship/content/v1\n" || name || "\n" || build` as the info.
 pub fn content_key(secret: &[u8; 32], name: &str, build: &str) -> [u8; 32] {
     let info = [CONTENT_INFO, name.as_bytes(), b"\n", build.as_bytes()].concat();
     let mut key = [0; 32];
@@ -53,7 +53,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Encrypts a stream into `ship-stream-v1` chunks. Call [`Encryptor::finish`] once everything is written.
+/// Encrypts a stream into `innship-stream-v1` chunks. Call [`Encryptor::finish`] once everything is written.
 pub struct Encryptor<W: Write> {
     cipher: XChaCha20Poly1305,
     prefix: [u8; NONCE_PREFIX],
@@ -109,7 +109,7 @@ impl<W: Write> Write for Encryptor<W> {
     }
 }
 
-/// Decrypts a `ship-stream-v1` stream as it's written. Writes fail with [`io::ErrorKind::InvalidData`] on the
+/// Decrypts a `innship-stream-v1` stream as it's written. Writes fail with [`io::ErrorKind::InvalidData`] on the
 /// first chunk that doesn't authenticate, and [`Decryptor::finish`] fails if the stream was cut short.
 pub struct Decryptor<W: Write> {
     cipher: XChaCha20Poly1305,
@@ -202,7 +202,7 @@ mod tests {
         let secret: [u8; 32] = std::array::from_fn(|i| i as u8);
         assert_eq!(
             hex(&content_key(&secret, "example-app", "AAECAwQFBgcICQoLDA0ODw")),
-            "0ac0673fbfa80a7bccd84192dd8e3c4485cadd8cca2a83f0270ea8672c5a81aa"
+            "989e9d6ce0cde06874eb61cf4b20e75e17d3acf078eaf3612d2297d5b37d0056"
         );
         assert_ne!(
             content_key(&secret, "example-app", "other"),

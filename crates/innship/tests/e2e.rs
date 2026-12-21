@@ -19,14 +19,14 @@ struct Project {
 
 impl Project {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("ship-e2e-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("innship-e2e-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("dist")).unwrap();
         let public = innship_core::SecretKey::parse(SEED).unwrap().public().encode();
         fs::write(dir.join("example.pub"), format!("{public}\n")).unwrap();
         let store = dir.join("store");
         fs::write(
-            dir.join("ship.toml"),
+            dir.join("innship.toml"),
             format!(
                 "name = \"example-app\"\ncontext = \"example-app/v1\\n\"\npublic_key = \"example.pub\"\nstorage = \"file://{}\"\n",
                 store.to_string_lossy().replace('\\', "/")
@@ -36,19 +36,19 @@ impl Project {
         Self { dir, public }
     }
 
-    fn ship(&self, args: &[&str]) -> String {
-        let output = Command::new(env!("CARGO_BIN_EXE_ship"))
+    fn innship(&self, args: &[&str]) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_innship"))
             .args(args)
             .current_dir(&self.dir)
-            .env("SHIP_SIGNING_KEY", SEED)
-            .env("SHIP_CONTENT_SECRET", CONTENT_SECRET)
-            .env_remove("SHIP_STORAGE")
-            .env_remove("SHIP_CONFIG")
+            .env("INNSHIP_SIGNING_KEY", SEED)
+            .env("INNSHIP_CONTENT_SECRET", CONTENT_SECRET)
+            .env_remove("INNSHIP_STORAGE")
+            .env_remove("INNSHIP_CONFIG")
             .output()
             .unwrap();
         assert!(
             output.status.success(),
-            "ship {args:?}: {}",
+            "innship {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
@@ -57,7 +57,7 @@ impl Project {
     fn publish(&self, version: &str, file: &str, contents: &[u8]) {
         let path = self.dir.join("dist").join(file);
         fs::write(&path, contents).unwrap();
-        self.ship(&["publish", "--version", version, path.to_str().unwrap()]);
+        self.innship(&["publish", "--version", version, path.to_str().unwrap()]);
     }
 
     fn serve(&self) -> String {
@@ -115,8 +115,8 @@ fn publishes_and_updates_a_single_file_app() {
     let asset = "example-app-linux-x86_64.AppImage";
     project.publish("v1.0.0", asset, b"one");
     project.publish("v1.1.0", asset, b"one point one");
-    project.ship(&["sign", "dist/example-app-linux-x86_64.AppImage"]);
-    project.ship(&["verify", "dist/example-app-linux-x86_64.AppImage"]);
+    project.innship(&["sign", "dist/example-app-linux-x86_64.AppImage"]);
+    project.innship(&["verify", "dist/example-app-linux-x86_64.AppImage"]);
     let base = project.serve();
 
     let installed = project.dir.join("example-app.AppImage");
@@ -150,7 +150,7 @@ fn publishes_and_updates_a_single_file_app() {
     );
     assert!(project.updater(&base, "1.0.0", asset, &installed).channel("beta").check().is_err());
 
-    project.ship(&["revoke", "1.1.0"]);
+    project.innship(&["revoke", "1.1.0"]);
     let update = project
         .updater(&base, "1.1.0", asset, &installed)
         .check()
@@ -160,8 +160,8 @@ fn publishes_and_updates_a_single_file_app() {
     assert!(project.updater(&base, "1.0.0", asset, &installed).check().unwrap().is_none());
 
     project.publish("1.2.0-beta.1", asset, b"beta");
-    project.ship(&["promote", "1.0.0", "--to", "canary"]);
-    let status = project.ship(&["status"]);
+    project.innship(&["promote", "1.0.0", "--to", "canary"]);
+    let status = project.innship(&["status"]);
     assert!(status.contains("beta         1.2.0-beta.1"), "{status}");
     assert!(status.contains("1.1.0                    revoked"), "{status}");
     let beta = project.updater(&base, "1.0.0", asset, &installed).channel("beta");
@@ -206,7 +206,7 @@ fn stages_mac_apps_from_dmg_and_zip() {
         .status()
         .unwrap();
     assert!(zipped.success());
-    project.ship(&["publish", "--version", "2.0.0", dmg.to_str().unwrap(), zip.to_str().unwrap()]);
+    project.innship(&["publish", "--version", "2.0.0", dmg.to_str().unwrap(), zip.to_str().unwrap()]);
     let base = project.serve();
 
     for asset in ["example-app-macos.dmg", "example-app-macos.zip"] {
@@ -237,7 +237,7 @@ fn publishes_and_updates_a_private_build() {
     let contents: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
     let path = project.dir.join("dist").join(asset);
     fs::write(&path, &contents).unwrap();
-    let out = project.ship(&[
+    let out = project.innship(&[
         "publish",
         "--version",
         "2.0.0-rc.1",
@@ -255,8 +255,8 @@ fn publishes_and_updates_a_private_build() {
         .unwrap()
         .to_owned();
     assert_eq!(
-        project.ship(&["content-key", "2.0.0-rc.1"]).trim(),
-        project.ship(&["content-key", &build]).trim()
+        project.innship(&["content-key", "2.0.0-rc.1"]).trim(),
+        project.innship(&["content-key", &build]).trim()
     );
 
     let mut keys = Vec::new();
@@ -323,14 +323,14 @@ fn publishes_and_updates_a_private_build() {
     assert_eq!(fs::read(updater.prepare(&update).unwrap().path()).unwrap(), contents);
 
     assert!(project.updater(&base, "1.0.0", asset, &installed).check().unwrap().is_none());
-    let status = project.ship(&["status"]);
+    let status = project.innship(&["status"]);
     assert!(status.contains(&format!("testers-q7x2 2.0.0-rc.1 (private {build})")), "{status}");
 }
 
 #[test]
 fn makes_content_secrets() {
     let project = Project::new("content-secret");
-    project.ship(&["keygen", "--content", "--out", "content.key"]);
+    project.innship(&["keygen", "--content", "--out", "content.key"]);
     let text = fs::read_to_string(project.dir.join("content.key")).unwrap();
     assert!(decode_key(&text).is_some());
 }

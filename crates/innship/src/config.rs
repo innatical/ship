@@ -7,10 +7,10 @@ use anyhow::{Context, Result, bail};
 use innship_core::{PublicKey, SecretKey};
 use serde::Deserialize;
 
-pub const SIGNING_KEY: &str = "SHIP_SIGNING_KEY";
-pub const CONTENT_SECRET: &str = "SHIP_CONTENT_SECRET";
+pub const SIGNING_KEY: &str = "INNSHIP_SIGNING_KEY";
+pub const CONTENT_SECRET: &str = "INNSHIP_CONTENT_SECRET";
 
-/// A project's `ship.toml`.
+/// A project's `innship.toml`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -45,11 +45,11 @@ pub struct S3 {
 }
 
 impl Config {
-    /// Reads `path`, or `ship.toml` in the current directory if it's there.
+    /// Reads `path`, or `innship.toml` in the current directory if it's there.
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let path = match path {
             Some(path) => path.to_owned(),
-            None if Path::new("ship.toml").exists() => PathBuf::from("ship.toml"),
+            None if Path::new("innship.toml").exists() => PathBuf::from("innship.toml"),
             None => return Ok(Self::default()),
         };
         let text = std::fs::read_to_string(&path).with_context(|| format!("couldn't read {}", path.display()))?;
@@ -59,14 +59,14 @@ impl Config {
     }
 
     pub fn name(&self) -> Result<&str> {
-        self.name.as_deref().context("set name in ship.toml")
+        self.name.as_deref().context("set name in innship.toml")
     }
 
-    /// The signing context, from `--context` or ship.toml. A literal `\n` in a flag is read as a newline.
+    /// The signing context, from `--context` or innship.toml. A literal `\n` in a flag is read as a newline.
     pub fn context(&self, flag: Option<&str>) -> Result<Vec<u8>> {
         let context = match flag {
             Some(flag) => flag.replace("\\n", "\n"),
-            None => self.context.clone().context("set context in ship.toml or pass --context")?,
+            None => self.context.clone().context("set context in innship.toml or pass --context")?,
         };
         if context.is_empty() {
             bail!("the signing context is empty");
@@ -74,7 +74,7 @@ impl Config {
         Ok(context.into_bytes())
     }
 
-    /// The public key from `flag` or ship.toml, given either as base64 or as a path to a file holding it.
+    /// The public key from `flag` or innship.toml, given either as base64 or as a path to a file holding it.
     pub fn public_key(&self, flag: Option<&str>) -> Result<Option<PublicKey>> {
         let Some(value) = flag.or(self.public_key.as_deref()) else {
             return Ok(None);
@@ -94,7 +94,7 @@ impl Config {
     }
 
     pub fn require_public_key(&self) -> Result<PublicKey> {
-        self.public_key(None)?.context("set public_key in ship.toml")
+        self.public_key(None)?.context("set public_key in innship.toml")
     }
 
     /// The channels whose releases are private builds.
@@ -123,7 +123,7 @@ impl Config {
         if let Some(public) = public
             && key.public() != *public
         {
-            bail!("{SIGNING_KEY} doesn't match the public key in ship.toml");
+            bail!("{SIGNING_KEY} doesn't match the public key in innship.toml");
         }
         Ok(key)
     }

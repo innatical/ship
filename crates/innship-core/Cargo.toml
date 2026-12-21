@@ -1,6 +1,6 @@
 [package]
 name = "innship-core"
-description = "Manifests, versions, ML-DSA-65 signatures and private build encryption shared by ship and innship-update."
+description = "Manifests, versions, ML-DSA-65 signatures and private build encryption shared by innship and innship-update."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

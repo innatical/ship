@@ -1,6 +1,6 @@
 [package]
 name = "innship-update"
-description = "Self-update client for apps released with ship: signed channel check, verified and optionally decrypted download, stage, swap and relaunch."
+description = "Self-update client for apps released with innship: signed channel check, verified and optionally decrypted download, stage, swap and relaunch."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

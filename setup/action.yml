@@ -1,12 +1,12 @@
-name: Set up ship
-description: Installs the ship release tool on the runner.
+name: Set up innship
+description: Installs the innship release tool on the runner.
 author: innatical
 branding:
   icon: package
   color: purple
 inputs:
   version:
-    description: The ship version to install, such as 0.1.0, or latest.
+    description: The innship version to install, such as 0.1.0, or latest.
     required: false
     default: latest
 runs:
@@ -14,5 +14,5 @@ runs:
   steps:
     - shell: bash
       env:
-        SHIP_INSTALL_VERSION: ${{ inputs.version }}
-      run: bash "$GITHUB_ACTION_PATH/install.sh" "$SHIP_INSTALL_VERSION"
+        INNSHIP_INSTALL_VERSION: ${{ inputs.version }}
+      run: bash "$GITHUB_ACTION_PATH/install.sh" "$INNSHIP_INSTALL_VERSION"

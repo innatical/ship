@@ -9,14 +9,14 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 
-pub const CERTIFICATE: &str = "SHIP_APPLE_CERTIFICATE";
-pub const CERTIFICATE_PASSWORD: &str = "SHIP_APPLE_CERTIFICATE_PASSWORD";
-pub const IDENTITY: &str = "SHIP_APPLE_IDENTITY";
-pub const KEYCHAIN: &str = "SHIP_APPLE_KEYCHAIN";
-pub const NOTARY_PROFILE: &str = "SHIP_APPLE_NOTARY_PROFILE";
-pub const API_KEY: &str = "SHIP_APPLE_API_KEY";
-pub const API_KEY_ID: &str = "SHIP_APPLE_API_KEY_ID";
-pub const API_ISSUER: &str = "SHIP_APPLE_API_ISSUER";
+pub const CERTIFICATE: &str = "INNSHIP_APPLE_CERTIFICATE";
+pub const CERTIFICATE_PASSWORD: &str = "INNSHIP_APPLE_CERTIFICATE_PASSWORD";
+pub const IDENTITY: &str = "INNSHIP_APPLE_IDENTITY";
+pub const KEYCHAIN: &str = "INNSHIP_APPLE_KEYCHAIN";
+pub const NOTARY_PROFILE: &str = "INNSHIP_APPLE_NOTARY_PROFILE";
+pub const API_KEY: &str = "INNSHIP_APPLE_API_KEY";
+pub const API_KEY_ID: &str = "INNSHIP_APPLE_API_KEY_ID";
+pub const API_ISSUER: &str = "INNSHIP_APPLE_API_ISSUER";
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
@@ -61,7 +61,7 @@ fn export(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Imports the base64 .p12 in `SHIP_APPLE_CERTIFICATE` into a new keychain on the search list.
+/// Imports the base64 .p12 in `INNSHIP_APPLE_CERTIFICATE` into a new keychain on the search list.
 pub fn keychain() -> Result<()> {
     let certificate: String = require(CERTIFICATE)?.split_whitespace().collect();
     let certificate = STANDARD
@@ -69,7 +69,7 @@ pub fn keychain() -> Result<()> {
         .with_context(|| format!("{CERTIFICATE} isn't base64"))?;
     let certificate_password = env(CERTIFICATE_PASSWORD).unwrap_or_default();
     let dir = temp_dir();
-    let keychain = dir.join(format!("ship-{}.keychain-db", std::process::id()));
+    let keychain = dir.join(format!("innship-{}.keychain-db", std::process::id()));
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     let password = innship_core::hex(&random);
@@ -80,7 +80,7 @@ pub fn keychain() -> Result<()> {
             .arg(&keychain),
     )?;
     output(Command::new("security").args(["unlock-keychain", "-p", &password]).arg(&keychain))?;
-    let p12 = dir.join(format!("ship-{}.p12", std::process::id()));
+    let p12 = dir.join(format!("innship-{}.p12", std::process::id()));
     write_private(&p12, &certificate)?;
     let imported = output(Command::new("security").arg("import").arg(&p12).arg("-k").arg(&keychain).args([
         "-P",
@@ -141,7 +141,7 @@ pub fn keychain() -> Result<()> {
 pub fn sign(path: &Path, identity: Option<&str>, entitlements: Option<&Path>) -> Result<()> {
     let identity = match identity {
         Some(identity) => identity.to_owned(),
-        None => require(IDENTITY).context("pass --identity or run ship macos keychain first")?,
+        None => require(IDENTITY).context("pass --identity or run innship macos keychain first")?,
     };
     if !path.exists() {
         bail!("{} doesn't exist", path.display());
@@ -184,7 +184,7 @@ pub fn notarize(path: &Path, staple: bool) -> Result<()> {
     let auth = auth(&mut cleanup)?;
     let submitted = (|| {
         let upload = if extension == "app" {
-            let zip = temp_dir().join(format!("ship-notarize-{}.zip", std::process::id()));
+            let zip = temp_dir().join(format!("innship-notarize-{}.zip", std::process::id()));
             cleanup.push(zip.clone());
             output(Command::new("ditto").args(["-c", "-k", "--keepParent"]).arg(path).arg(&zip))?;
             zip
@@ -249,7 +249,7 @@ fn auth(cleanup: &mut Vec<PathBuf>) -> Result<Vec<String>> {
     }
     let key = env(API_KEY).with_context(|| format!("set {NOTARY_PROFILE}, or {API_KEY}, {API_KEY_ID} and {API_ISSUER}"))?;
     let path = if key.trim_start().starts_with("-----BEGIN") {
-        let path = temp_dir().join(format!("ship-notary-{}.p8", std::process::id()));
+        let path = temp_dir().join(format!("innship-notary-{}.p8", std::process::id()));
         write_private(&path, key.as_bytes())?;
         cleanup.push(path.clone());
         path
