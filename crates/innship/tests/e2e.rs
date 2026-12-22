@@ -809,3 +809,58 @@ path = "backup.key"
     assert!(resigned && output.contains("one: already re-signed for key epoch 2"), "{output}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn downloads_only_the_chunks_it_lacks() {
+    let project = Project::new("chunks");
+    let config = project.dir.join("innship.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{text}chunked = [\"*.squashfs\"]\n")).unwrap();
+    let mut state = 5u64;
+    let old: Vec<u8> = (0..(8 << 20))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let mut new = old.clone();
+    new.splice(4 << 20..4 << 20, b"a new package".iter().copied());
+    project.publish("1.0.0", "base.squashfs", &old);
+    project.publish("1.1.0", "base.squashfs", &new);
+    let base = project.serve();
+
+    let seed = project.dir.join("installed.squashfs");
+    fs::write(&seed, &old).unwrap();
+    let updater = Updater::new("example-app", &base, &project.public, CONTEXT).unwrap();
+    let release = updater.signed("1.1.0").unwrap().manifest;
+    let update = updater.update(&release, "base.squashfs").unwrap();
+    assert!(update.chunked());
+
+    let to = project.dir.join("new.squashfs");
+    let mut last = (0, 0);
+    updater
+        .download_reusing(&update, &to, &[project.dir.join("missing"), seed.clone()], &mut |done, needed| {
+            last = (done, needed)
+        })
+        .unwrap();
+    assert_eq!(fs::read(&to).unwrap(), new);
+    assert_eq!(last.0, last.1);
+    assert!(last.1 < new.len() as u64 / 4, "downloaded {} of {}", last.1, new.len());
+
+    let whole = project.dir.join("whole.squashfs");
+    updater.download(&update, &whole).unwrap();
+    assert_eq!(fs::read(&whole).unwrap(), new);
+
+    let chunks = project.dir.join("store/chunks");
+    for entry in fs::read_dir(&chunks).unwrap().flatten() {
+        if entry.metadata().unwrap().len() > 1000 {
+            fs::write(entry.path(), b"evil").unwrap();
+        }
+    }
+    let tampered = project.dir.join("tampered.squashfs");
+    assert!(updater.download(&update, &tampered).is_err());
+    assert!(!tampered.exists());
+    assert!(!project.dir.join(".tampered.squashfs.chunks").exists());
+}

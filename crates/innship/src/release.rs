@@ -1,15 +1,17 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, mpsc},
 };
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use innship_core::{
-    COSIG, Encrypted, FileEntry, Freshness, Hashing, INDEX, Index, KeyRotation, Listed, MANIFEST, Manifest, PublicKey, Revoked,
+    COSIG, ChunkList, Encrypted, FileEntry, Freshness, Hashing, INDEX, Index, KeyRotation, Listed, MANIFEST, Manifest, PublicKey, Revoked,
     RotationFile, SCHEMA, SIG, STABLE, SecretKey, Trusted, Version, channel_key,
+    chunks::{self, Chunk, Chunker, chunk_key},
     content::{self, Encryptor, NONCE_PREFIX},
     cosign_context, fallback, file_key, private_dir, rotation_context, rotation_key, sha256_hex, valid_build_id, valid_channel,
     valid_file_name, valid_key,
@@ -22,6 +24,8 @@ use crate::{
 
 /// Channels that moved, and the release each moved to.
 type Moved = Vec<(String, Version)>;
+
+const CHUNK_UPLOADS: usize = 8;
 
 /// Everything needed to read and write a project's releases.
 pub struct Releases<'a> {
@@ -201,6 +205,8 @@ pub struct Publish<'a> {
     pub requires: BTreeMap<String, String>,
     pub meta: BTreeMap<String, serde_json::Value>,
     pub required: Vec<&'a str>,
+    /// Name patterns of files to store as chunks.
+    pub chunked: Vec<&'a str>,
     pub force: bool,
     pub private: bool,
     pub private_channels: Vec<&'a str>,
@@ -218,6 +224,7 @@ impl<'a> Publish<'a> {
             requires: BTreeMap::new(),
             meta: BTreeMap::new(),
             required: Vec::new(),
+            chunked: Vec::new(),
             force: false,
             private: false,
             private_channels: Vec::new(),
@@ -578,6 +585,10 @@ impl Releases<'_> {
             std::fs::create_dir_all(&copies)?;
             let from = source.parsed_version().map_err(anyhow::Error::msg)?;
             for (name, entry) in &source.files {
+                if entry.chunks.is_some() {
+                    files.insert(name.clone(), entry.clone());
+                    continue;
+                }
                 let path = copies.join(name);
                 self.storage.download(&file_key(&from, name), &path)?;
                 let copied = hash(&path)?;
@@ -603,6 +614,17 @@ impl Releases<'_> {
         }
         if files.is_empty() {
             bail!("there are no files to publish");
+        }
+        let chunked: BTreeSet<String> = paths
+            .keys()
+            .filter(|name| publish.chunked.iter().any(|pattern| matches(pattern, name)))
+            .cloned()
+            .collect();
+        if private && !chunked.is_empty() {
+            bail!(
+                "private builds can't have chunked files, and {} would be",
+                chunked.iter().next().expect("one")
+            );
         }
         let missing: Vec<_> = publish.required.iter().filter(|name| !files.contains_key(**name)).collect();
         if !missing.is_empty() {
@@ -657,7 +679,20 @@ impl Releases<'_> {
                 match content_secret {
                     Some(content_secret) => self.upload_private(&mut manifest, &paths, &content_secret)?,
                     None => {
+                        let stored: HashSet<String> = match chunked.is_empty() {
+                            true => HashSet::new(),
+                            false => self.storage.list("chunks/")?.into_iter().collect(),
+                        };
                         for (name, path) in &paths {
+                            if chunked.contains(name) {
+                                let (list, new, count) =
+                                    ui::spin(format!("uploading {name} in chunks"), format!("uploaded {name}"), || {
+                                        self.upload_chunks(path, &stored)
+                                    })?;
+                                ui::note(format!("{name} has {new} new chunks of {count}"));
+                                manifest.files.get_mut(name).expect("every path has an entry").chunks = Some(list);
+                                continue;
+                            }
                             ui::spin(format!("uploading {name}"), format!("uploaded {name}"), || {
                                 self.storage
                                     .put(&file_key(&version, name), Body::File(path), content_type(name), IMMUTABLE)
@@ -679,6 +714,53 @@ impl Releases<'_> {
             signature,
             key,
         })
+    }
+
+    /// Uploads the chunks of `path` that aren't in `stored` yet, then its chunk list. Returns the list, how many
+    /// chunks were new and how many there are.
+    fn upload_chunks(&self, path: &Path, stored: &HashSet<String>) -> Result<(ChunkList, usize, usize)> {
+        let (sent, received) = mpsc::sync_channel::<(String, Vec<u8>)>(CHUNK_UPLOADS * 2);
+        let received = Mutex::new(received);
+        let mut list = Vec::new();
+        let mut new = HashSet::new();
+        std::thread::scope(|scope| -> Result<()> {
+            let workers: Vec<_> = (0..CHUNK_UPLOADS)
+                .map(|_| {
+                    scope.spawn(|| -> Result<()> {
+                        loop {
+                            let next = received.lock().expect("the queue isn't poisoned").recv();
+                            let Ok((key, data)) = next else { return Ok(()) };
+                            self.storage.put(&key, Body::Bytes(&data), "application/octet-stream", IMMUTABLE)?;
+                        }
+                    })
+                })
+                .collect();
+            let mut chunker = Chunker::new(File::open(path).with_context(|| format!("couldn't open {}", path.display()))?);
+            while let Some((_, data)) = chunker.next_chunk()? {
+                let chunk = Chunk::of(data);
+                list.push(chunk);
+                let key = chunk.key();
+                if !stored.contains(&key) && new.insert(chunk.sha256) && sent.send((key, data.to_vec())).is_err() {
+                    break;
+                }
+            }
+            drop(sent);
+            for worker in workers {
+                worker.join().expect("upload threads don't panic")?;
+            }
+            Ok(())
+        })?;
+        let bytes = chunks::encode(&list);
+        let sha256 = sha256_hex(&bytes);
+        let key = chunk_key(&sha256);
+        if !stored.contains(&key) {
+            self.storage.put(&key, Body::Bytes(&bytes), "application/octet-stream", IMMUTABLE)?;
+        }
+        let list_entry = ChunkList {
+            sha256,
+            size: bytes.len() as u64,
+        };
+        Ok((list_entry, new.len(), list.len()))
     }
 
     fn upload_private(&self, manifest: &mut Manifest, paths: &BTreeMap<String, PathBuf>, content_secret: &[u8; 32]) -> Result<()> {
@@ -1137,6 +1219,24 @@ impl Releases<'_> {
     }
 }
 
+/// Whether `name` matches `pattern`, where `*` matches any run of characters.
+pub fn matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else { return false };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
 fn hash(path: &Path) -> Result<FileEntry> {
     let mut file = File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
     let mut hashing = Hashing::new(io::sink());
@@ -1295,6 +1395,91 @@ mod tests {
         f.publish("1.1.0", None).unwrap();
         assert_eq!(f.on("beta"), "1.1.0");
         assert_eq!(f.on(STABLE), "1.1.0");
+    }
+
+    #[test]
+    fn stores_matching_files_as_shared_chunks() {
+        let f = Fixture::new("chunks");
+        let releases = f.releases();
+        let mut state = 11u64;
+        let base: Vec<u8> = (0..(6 << 20))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let layer = f.dir.join("dist/base.squashfs");
+        let other = f.dir.join("dist/notes.txt");
+        std::fs::write(&other, "notes").unwrap();
+        let publish = |version: &str, contents: &[u8]| {
+            std::fs::write(&layer, contents).unwrap();
+            let files = [layer.clone(), other.clone()];
+            let published = releases
+                .publish(
+                    &Publish {
+                        chunked: vec!["*.squashfs"],
+                        ..Publish::new(version, &files)
+                    },
+                    &f.secret,
+                )
+                .unwrap();
+            releases.finish(&published, &f.secret).unwrap();
+            releases.find(version).unwrap()
+        };
+        let chunk_files = || std::fs::read_dir(f.dir.join("store/chunks")).unwrap().count();
+        let rebuild = |release: &Manifest| {
+            let list = release.files["base.squashfs"].chunks.clone().unwrap();
+            let list = chunks::decode(&std::fs::read(f.dir.join("store").join(chunk_key(&list.sha256))).unwrap()).unwrap();
+            list.iter()
+                .flat_map(|chunk| std::fs::read(f.dir.join("store").join(chunk.key())).unwrap())
+                .collect::<Vec<u8>>()
+        };
+
+        let first = publish("1.0.0", &base);
+        assert!(first.files["notes.txt"].chunks.is_none());
+        assert!(!f.dir.join("store/1.0.0/base.squashfs").exists());
+        assert!(f.dir.join("store/1.0.0/notes.txt").exists());
+        assert_eq!(rebuild(&first), base);
+        let before = chunk_files();
+
+        let mut changed = base[..3 << 20].to_vec();
+        changed.extend_from_slice(b"a new package");
+        changed.extend_from_slice(&base[3 << 20..]);
+        let second = publish("1.1.0", &changed);
+        assert_eq!(rebuild(&second), changed);
+        assert!(chunk_files() - before <= 4, "{} new chunk files", chunk_files() - before);
+        assert_eq!(Manifest::parse(&second.to_json()).unwrap(), second);
+
+        let promoted = Publish {
+            from: Some("1.1.0"),
+            ..Publish::new("1.2.0", &[])
+        };
+        let published = releases.publish(&promoted, &f.secret).unwrap();
+        releases.finish(&published, &f.secret).unwrap();
+        assert_eq!(releases.find("1.2.0").unwrap().files, second.files);
+
+        std::fs::write(&layer, &base).unwrap();
+        let files = [layer.clone()];
+        let private = Publish {
+            chunked: vec!["*.squashfs"],
+            private: true,
+            content_secret: Some([3; 32]),
+            ..Publish::new("1.3.0", &files)
+        };
+        assert!(releases.publish(&private, &f.secret).is_err());
+    }
+
+    #[test]
+    fn matches_name_patterns() {
+        assert!(matches("*.squashfs", "base.squashfs"));
+        assert!(matches("innos-*-amd64.*", "innos-base-amd64.squashfs"));
+        assert!(matches("exact.iso", "exact.iso"));
+        assert!(!matches("exact.iso", "exact.iso2"));
+        assert!(!matches("*.squashfs", "base.squashfs.sig"));
+        assert!(!matches("a*a", "a"));
+        assert!(matches("*", "anything"));
     }
 
     #[test]

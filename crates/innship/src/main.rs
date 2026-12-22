@@ -384,6 +384,7 @@ fn run(cli: Cli) -> Result<()> {
                 requires,
                 meta,
                 required: project.config.assets.values().map(String::as_str).collect(),
+                chunked: project.config.chunked.iter().map(String::as_str).collect(),
                 force: *force,
                 private: *private,
                 private_channels: project.config.private_channels(),
@@ -401,7 +402,14 @@ fn run(cli: Cli) -> Result<()> {
                 if from.is_some() {
                     bail!("--github-release needs the files themselves, not --from");
                 }
-                let mut attach = files.clone();
+                let mut attach: Vec<PathBuf> = files
+                    .iter()
+                    .filter(|file| {
+                        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                        !project.config.chunked.iter().any(|pattern| release::matches(pattern, name))
+                    })
+                    .cloned()
+                    .collect();
                 attach.extend([manifest.clone(), signature_path(&manifest)]);
                 let title = format!("{} {}", releases.name, published.version);
                 let attached = github::release(tag, &title, published.version.is_prerelease(), &attach);

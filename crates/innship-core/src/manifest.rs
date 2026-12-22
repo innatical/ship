@@ -139,6 +139,16 @@ pub struct FileEntry {
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted: Option<Encrypted>,
+    /// Set when the file is stored as chunks: the SHA-256 and size of its chunk list, which is stored at
+    /// `chunks/<sha256>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<ChunkList>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkList {
+    pub sha256: String,
+    pub size: u64,
 }
 
 /// How a private build's file is stored: its path under the prefix, the ciphertext's SHA-256 and size, and the
@@ -158,8 +168,13 @@ impl FileEntry {
             sha256,
             size,
             encrypted: None,
+            chunks: None,
         }
     }
+}
+
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Where a private build's files and manifest live under the storage prefix.
@@ -262,6 +277,14 @@ impl Manifest {
             if !valid_file_name(name) {
                 return Err(format!("the manifest names a file {name:?}"));
             }
+            if let Some(chunks) = &file.chunks {
+                if self.build.is_some() {
+                    return Err(format!("{name} is chunked, but private builds can't be"));
+                }
+                if !is_sha256(&chunks.sha256) {
+                    return Err(format!("{name}'s chunk list hash isn't readable"));
+                }
+            }
             match (&self.build, &file.encrypted) {
                 (None, None) => {}
                 (Some(build), Some(encrypted)) => {
@@ -293,12 +316,13 @@ impl Manifest {
         })
     }
 
-    /// Where a file of this release lives under the storage prefix.
+    /// Where a file of this release lives under the storage prefix. For a chunked file, that's its chunk list.
     pub fn file_path(&self, name: &str) -> Option<String> {
         let file = self.files.get(name)?;
-        match &file.encrypted {
-            Some(encrypted) => Some(encrypted.path.clone()),
-            None => Some(file_key(&self.parsed_version().ok()?, name)),
+        match (&file.encrypted, &file.chunks) {
+            (Some(encrypted), _) => Some(encrypted.path.clone()),
+            (None, Some(chunks)) => Some(crate::chunks::chunk_key(&chunks.sha256)),
+            (None, None) => Some(file_key(&self.parsed_version().ok()?, name)),
         }
     }
 

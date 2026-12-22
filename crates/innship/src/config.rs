@@ -32,6 +32,10 @@ pub struct Config {
     pub s3: S3,
     #[serde(default)]
     pub assets: BTreeMap<String, String>,
+    /// Files whose names match one of these, where `*` matches anything, are stored as chunks shared between
+    /// releases, so clients download only what changed.
+    #[serde(default)]
+    pub chunked: Vec<String>,
     #[serde(default)]
     pub channels: BTreeMap<String, Channel>,
     #[serde(default)]
@@ -61,6 +65,8 @@ pub struct ProjectConfig {
     pub lifetime: Option<String>,
     #[serde(default)]
     pub assets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub chunked: Vec<String>,
     #[serde(default)]
     pub channels: BTreeMap<String, Channel>,
     /// The newest rotation innship wrote for this project. `innship watch` fails when storage has any other.
@@ -146,6 +152,8 @@ impl Config {
         let name = project.name.clone().unwrap_or_else(|| id.to_owned());
         let mut assets = self.assets.clone();
         assets.extend(project.assets.clone());
+        let mut chunked = self.chunked.clone();
+        chunked.extend(project.chunked.clone());
         let mut channels = self.channels.clone();
         channels.extend(project.channels.clone());
         let mut keys = self.keys.clone();
@@ -158,6 +166,7 @@ impl Config {
             url: project.url.clone().or_else(|| under(&self.url)),
             lifetime: project.lifetime.clone().or_else(|| self.lifetime.clone()),
             assets,
+            chunked,
             channels,
             keys,
             project: Some(id.to_owned()),

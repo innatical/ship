@@ -17,9 +17,10 @@ innship keeps every release under one storage prefix, which is served read-only 
 <prefix>/keys/<epoch>.json.cosig          its signature with the signing key, when it has one
 <prefix>/drafts/keys/<epoch>.json         a rotation waiting for CI's co-signature
 <prefix>/private/<build>/...              private builds, described in private.md
+<prefix>/chunks/<sha256>                  a chunk of a chunked file, or a chunk list
 ```
 
-Everything under `<version>/` and `keys/` is immutable and is uploaded with `Cache-Control: public, max-age=31536000, immutable`. Publishing the same version again only succeeds when the files are byte-for-byte the same, so a retried CI run is safe. Manifest signatures, channel pointers and the index change when they're re-signed, so they're uploaded with `Cache-Control: public, max-age=60`.
+Everything under `<version>/`, `chunks/` and `keys/` is immutable and is uploaded with `Cache-Control: public, max-age=31536000, immutable`. Publishing the same version again only succeeds when the files are byte-for-byte the same, so a retried CI run is safe. Manifest signatures, channel pointers and the index change when they're re-signed, so they're uploaded with `Cache-Control: public, max-age=60`.
 
 `innship publish` uploads the files first, then the version's manifest, and the channel pointer last, so a client never sees a pointer to a release that isn't fully uploaded.
 
@@ -60,6 +61,8 @@ The version directory uses the canonical version: no leading `v` and no `+build`
 
 `files` maps each file name to its lowercase hex SHA-256 and its size in bytes. In a private build each file also has an `encrypted` object that says where its ciphertext is stored and how it was encrypted. File names are plain names made of letters, digits, `.`, `-`, `_` and `+`.
 
+A file can have `chunks`, the SHA-256 and size of its chunk list, instead of being stored under `<version>/`. See [Chunked files](#chunked-files).
+
 `requires` maps names to the oldest version of each that the release runs on. A client that doesn't provide a name, or provides an older version, can't run the release. Names are lowercase letters, digits, `-` and `_`.
 
 `meta` holds anything else the publisher wants signed with the release. innship never reads it.
@@ -67,6 +70,19 @@ The version directory uses the canonical version: no leading `v` and no `+build`
 `revoked` lists every revoked version on every channel, and every version below `revoked_below` is revoked too.
 
 `issued` and `expires` are Unix times on pointers and the index. `expires` is only there when `lifetime` is set. A client refuses an expired one, and with a state directory, one issued before the newest it has trusted.
+
+## Chunked files
+
+A chunked file is stored as chunks cut by content-defined chunking. Each chunk is stored at `chunks/<sha256>`, named by the SHA-256 of its bytes, and is shared by every release that has it. The chunk list is stored the same way, under its own SHA-256:
+
+```
+innship-chunks 1\n
+then, for each chunk in order: its 32-byte SHA-256, then its size as a 4-byte little-endian number
+```
+
+The manifest signs the chunk list's hash, and the list's sizes add up to the file's `size`. A client checks the list, each chunk and the whole file against their hashes. Chunks it already has in other files on disk don't need downloading, because the same bytes always split into the same chunks.
+
+Chunks are cut with a gear hash over the bytes. A chunk is between 128 KiB and 2 MiB long, and about 512 KiB on average. The gear table, masks and bounds are part of the format and are fixed in `innship-core`'s `chunks` module.
 
 ## Index
 

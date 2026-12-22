@@ -58,6 +58,16 @@ includes = ["stable"]
 
 `context` is mixed into every signature so they only verify for this project. Pick it once and never change it. `public_key` can be the key itself or a path relative to `innship.toml`. `url` is where `storage` is served publicly. When `[assets]` is set, `innship publish` refuses a release that's missing any of them. Without an `[s3]` endpoint, innship uses the standard S3 endpoint for the configured region.
 
+### Chunked files
+
+Big files that change a little from one release to the next, such as disk images, can be stored in chunks:
+
+```toml
+chunked = ["*.squashfs"]
+```
+
+`innship publish` splits each matching file into chunks of about 512 KB, cut by its content, and uploads only the chunks storage doesn't already have. The release's manifest points at the file's chunk list instead of a copy of the file. A client that has an older copy passes it to `download_reusing`, which rebuilds the new file from the chunks the old one shares with it and downloads only the rest. Chunked files aren't attached to GitHub releases, and private builds can't have them.
+
 ### Several projects in one file
 
 The parts of one product, such as a server, a desktop app and an installer, can live in one `innship.toml` and share its keys and settings. Each table under `[projects]` is a project of its own:

@@ -13,19 +13,24 @@
 //! [provides](Updater::provides), and the updater picks the newest one it can run.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub use innship_core::content::{content_key, decode_key};
 use innship_core::{
-    COSIG, Chain, Freshness, Hashing, INDEX, ROTATION_WAIT, RotationFile, SIG, Trusted, channel_key,
+    COSIG, Chain, ChunkList, Freshness, Hashing, INDEX, ROTATION_WAIT, RotationFile, SIG, Trusted, channel_key,
+    chunks::{self, Chunk, Chunker},
     content::{Decryptor, NONCE_PREFIX},
     rotation_key, sha256_hex,
 };
@@ -41,6 +46,8 @@ pub const UPDATED: &str = "--updated";
 const MANIFEST_LIMIT: u64 = 1 << 20;
 const INDEX_LIMIT: u64 = 16 << 20;
 const ROTATION_CHECK: Duration = Duration::from_secs(60);
+const CHUNK_DOWNLOADS: usize = 6;
+const CHUNK_TRIES: usize = 3;
 
 #[derive(Debug)]
 pub struct Error(String);
@@ -138,6 +145,7 @@ pub struct Update {
     sha256: String,
     size: u64,
     sealed: Option<Sealed>,
+    chunks: Option<ChunkList>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +175,11 @@ impl Update {
     /// The private build id, if this update is one.
     pub fn build(&self) -> Option<&str> {
         self.sealed.as_ref().map(|s| s.build.as_str())
+    }
+
+    /// Whether the file is stored as chunks, so [`Updater::download_reusing`] can skip what's already here.
+    pub fn chunked(&self) -> bool {
+        self.chunks.is_some()
     }
 }
 
@@ -638,6 +651,7 @@ impl Updater {
             size: file.size,
             version: release.version.clone(),
             sealed,
+            chunks: file.chunks.clone(),
             manifest: release.clone(),
         })
     }
@@ -645,6 +659,152 @@ impl Updater {
     /// Downloads a release's file to `to`, checked against its signed hash. Nothing is left at `to` if it fails.
     pub fn download(&self, update: &Update, to: &Path) -> Result<()> {
         self.download_file(update, to)
+    }
+
+    /// Like [`Self::download`], but a chunked file is rebuilt from any of its chunks found in `seeds`, such as an
+    /// older copy of it, and only the rest are downloaded. `progress` gets the bytes downloaded so far and how many
+    /// have to be.
+    pub fn download_reusing(&self, update: &Update, to: &Path, seeds: &[PathBuf], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+        let Some(list) = &update.chunks else {
+            self.download_file(update, to)?;
+            progress(update.size, update.size);
+            return Ok(());
+        };
+        let parts = sibling(to, "chunks")?;
+        let downloaded = self.download_chunked(update, list, to, &parts, seeds, progress);
+        let _ = fs::remove_dir_all(&parts);
+        if downloaded.is_err() {
+            let _ = fs::remove_file(to);
+        }
+        downloaded
+    }
+
+    fn download_chunked(
+        &self,
+        update: &Update,
+        list: &ChunkList,
+        to: &Path,
+        parts: &Path,
+        seeds: &[PathBuf],
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<()> {
+        let bytes = get(&self.agent, &update.url, list.size)?;
+        if bytes.len() as u64 != list.size || sha256_hex(&bytes) != list.sha256 {
+            return fail("the chunk list didn't download correctly");
+        }
+        let chunks = chunks::decode(&bytes).map_err(Error)?;
+        if chunks.iter().map(|c| u64::from(c.size)).sum::<u64>() != update.size {
+            return fail("the chunk list doesn't add up to the signed file");
+        }
+        let wanted: HashSet<[u8; 32]> = chunks.iter().map(|c| c.sha256).collect();
+        let mut local: HashMap<[u8; 32], (usize, u64)> = HashMap::new();
+        for (n, seed) in seeds.iter().enumerate() {
+            let Ok(file) = File::open(seed) else { continue };
+            let mut chunker = Chunker::new(file);
+            while let Some((offset, data)) = chunker.next_chunk()? {
+                let chunk = Chunk::of(data);
+                if wanted.contains(&chunk.sha256) {
+                    local.entry(chunk.sha256).or_insert((n, offset));
+                }
+            }
+        }
+        let mut missing: Vec<Chunk> = Vec::new();
+        let mut queued = HashSet::new();
+        for chunk in &chunks {
+            if !local.contains_key(&chunk.sha256) && queued.insert(chunk.sha256) {
+                missing.push(*chunk);
+            }
+        }
+        let needed: u64 = missing.iter().map(|c| u64::from(c.size)).sum();
+        progress(0, needed);
+        fs::create_dir_all(parts)?;
+        self.fetch_chunks(&missing, parts, needed, progress)?;
+
+        let mut out = Hashing::new(File::create(to)?);
+        let mut open: HashMap<usize, File> = HashMap::new();
+        let mut buf = vec![0; chunks::MAX];
+        for chunk in &chunks {
+            let data = &mut buf[..chunk.size as usize];
+            match local.get(&chunk.sha256) {
+                Some(&(n, offset)) => {
+                    let file = match open.entry(n) {
+                        std::collections::hash_map::Entry::Occupied(file) => file.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(slot) => slot.insert(File::open(&seeds[n])?),
+                    };
+                    file.seek(SeekFrom::Start(offset))?;
+                    file.read_exact(data)?;
+                }
+                None => File::open(parts.join(chunk.hex()))?.read_exact(data)?,
+            }
+            if Chunk::of(data) != *chunk {
+                return fail("a chunk changed while the update was being put together");
+            }
+            out.write_all(data)?;
+        }
+        let (sha256, size, file) = out.finish();
+        file.sync_all()?;
+        if size != update.size || sha256 != update.sha256 {
+            return fail("the update didn't download correctly");
+        }
+        Ok(())
+    }
+
+    fn fetch_chunks(&self, missing: &[Chunk], parts: &Path, needed: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let (sent, received) = mpsc::channel::<Result<u64>>();
+        std::thread::scope(|scope| {
+            for _ in 0..CHUNK_DOWNLOADS.min(missing.len()) {
+                let sent = sent.clone();
+                let (next, stop) = (&next, &stop);
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(chunk) = missing.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        let fetched = self.fetch_chunk(chunk, parts);
+                        if fetched.is_err() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        if sent.send(fetched.map(|()| u64::from(chunk.size))).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(sent);
+            let mut done = 0;
+            let mut failed = None;
+            for fetched in received {
+                match fetched {
+                    Ok(size) => {
+                        done += size;
+                        progress(done, needed);
+                    }
+                    Err(error) => {
+                        stop.store(true, Ordering::Relaxed);
+                        failed.get_or_insert(error);
+                    }
+                }
+            }
+            failed.map_or(Ok(()), Err)
+        })
+    }
+
+    fn fetch_chunk(&self, chunk: &Chunk, parts: &Path) -> Result<()> {
+        let url = format!("{}/{}", self.base, chunk.key());
+        let mut last = Error("no tries".into());
+        for _ in 0..CHUNK_TRIES {
+            match get(&self.agent, &url, u64::from(chunk.size)) {
+                Ok(data) if Chunk::of(&data) == *chunk => {
+                    fs::write(parts.join(chunk.hex()), data)?;
+                    return Ok(());
+                }
+                Ok(_) => last = Error(format!("chunk {} didn't download correctly", chunk.hex())),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
     }
 
     fn fetch(&self, key: &str) -> Result<Vec<u8>> {
@@ -685,6 +845,9 @@ impl Updater {
     }
 
     fn download_file(&self, update: &Update, to: &Path) -> Result<()> {
+        if update.chunks.is_some() {
+            return self.download_reusing(update, to, &[], &mut |_, _| {});
+        }
         let key = match &update.sealed {
             Some(sealed) => Some(self.content_key(update, sealed)?),
             None => None,
@@ -888,6 +1051,14 @@ impl Write for Sink {
             Self::Sealed(w) => w.flush(),
         }
     }
+}
+
+fn get(agent: &Agent, url: &str, size: u64) -> Result<Vec<u8>> {
+    let mut response = agent.get(url).call()?;
+    if !response.status().is_success() {
+        return fail(format!("{url} answered {}", response.status()));
+    }
+    Ok(response.body_mut().with_config().limit(size.saturating_add(1)).read_to_vec()?)
 }
 
 fn now() -> u64 {
