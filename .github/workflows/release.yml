@@ -20,8 +20,6 @@ jobs:
             asset: innship-linux-x86_64
           - runner: ubuntu-22.04-arm
             asset: innship-linux-aarch64
-          - runner: macos-latest
-            asset: innship-macos-universal
           - runner: windows-latest
             asset: innship-windows-x86_64.exe
     runs-on: ${{ matrix.runner }}
@@ -34,15 +32,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked --release
-      - if: runner.os == 'macOS'
-        run: |
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          cargo build --locked --release --bin innship --target aarch64-apple-darwin
-          cargo build --locked --release --bin innship --target x86_64-apple-darwin
-          lipo -create -output "${{ matrix.asset }}" \
-            target/aarch64-apple-darwin/release/innship target/x86_64-apple-darwin/release/innship
-      - if: runner.os != 'macOS'
-        run: |
+      - run: |
           cargo build --locked --release --bin innship
           cp "target/release/innship$([ "$RUNNER_OS" = Windows ] && echo .exe)" "${{ matrix.asset }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -62,11 +52,17 @@ jobs:
           pattern: innship-*
           path: dist
           merge-multiple: true
+      # macOS runners are too slow, so scripts/release-macos.sh builds that one locally onto a draft release.
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern innship-macos-universal --dir dist || {
+            echo "::error::$TAG has no draft release with innship-macos-universal. Run scripts/release-macos.sh $TAG first."
+            exit 1
+          }
           cd dist
           sha256sum innship-* > SHA256SUMS
-          prerelease=$(case "$TAG" in *-*) echo --prerelease ;; esac)
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "innship ${TAG#v}" --generate-notes $prerelease innship-* SHA256SUMS
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber innship-* SHA256SUMS
+          prerelease=$(case "$TAG" in *-*) echo true ;; *) echo false ;; esac)
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease="$prerelease"
