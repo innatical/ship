@@ -17,10 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{
-    Parser, Subcommand,
-    builder::{Styles, styling::AnsiColor},
-};
+use clap::{Parser, Subcommand};
 use innship_core::{INDEX, MANIFEST, PublicKey, SIG, SecretKey};
 
 use crate::{
@@ -29,18 +26,9 @@ use crate::{
     storage::{Body, Storage},
 };
 
-const STYLES: Styles = Styles::styled()
-    .header(AnsiColor::Green.on_default().bold())
-    .usage(AnsiColor::Green.on_default().bold())
-    .literal(AnsiColor::Cyan.on_default().bold())
-    .placeholder(AnsiColor::Cyan.on_default())
-    .error(AnsiColor::Red.on_default().bold())
-    .valid(AnsiColor::Cyan.on_default().bold())
-    .invalid(AnsiColor::Yellow.on_default().bold());
-
 /// Sign, publish, promote and revoke releases of self-updating apps, and sign and notarize them for macOS.
 #[derive(Parser)]
-#[command(name = "innship", version, styles = STYLES)]
+#[command(name = "innship", version, styles = ui::styles())]
 struct Cli {
     /// The project's config. Defaults to innship.toml in the current directory.
     #[arg(long, global = true, env = "INNSHIP_CONFIG")]
@@ -214,7 +202,7 @@ enum Macos {
 }
 
 fn main() -> ExitCode {
-    ui::init();
+    ui::init("innship");
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -608,7 +596,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Status => {
             let scope = manage::Scope::load(&cli, config)?;
             let group = scope.is_group();
-            let spinner = ui::Spinner::start(match group {
+            let spinner = ui::Progress::start(match group {
                 true => format!("reading {} projects", scope.members.len()),
                 false => "reading the project".into(),
             });

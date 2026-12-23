@@ -191,7 +191,7 @@ pub fn notarize(path: &Path, staple: bool) -> Result<()> {
         } else {
             path.to_owned()
         };
-        let spinner = crate::ui::Spinner::start(format!(
+        let spinner = crate::ui::Progress::start(format!(
             "notarizing {}; Apple usually takes a few minutes",
             crate::ui::em(path.display())
         ));

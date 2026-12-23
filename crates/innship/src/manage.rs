@@ -15,7 +15,7 @@ use crate::{
     keys::{self, BackupHolder, Keys, Task, Trigger, prompt, sheet},
     release::{self, Rotations},
     storage,
-    ui::{self, eprint, eprintln},
+    ui::{self, eprintln},
 };
 
 /// The projects a key command acts on, and the innship.toml that says where their keys go. A file with `[projects]`
@@ -762,7 +762,7 @@ fn get_cosignatures(pairs: &[(&Project, &KeyRotation)], backup: &SecretKey, trig
             trigger.run(Task::Cosign).context("innship cosign didn't finish in CI")?;
             None
         }
-        None => Some(ui::Spinner::start(format!(
+        None => Some(ui::Progress::start(format!(
             "run {} in CI now; waiting for its signature",
             ui::em("innship cosign")
         ))),
@@ -1160,19 +1160,24 @@ fn write_down(key: &SecretKey, holder: &dyn BackupHolder) -> Result<()> {
         return Ok(());
     }
     let sheet = sheet::encode(key);
-    eprintln!(
-        "\nWrite the backup key down and keep it somewhere safe, away from this computer. It's the way back if {} is lost.\n\n    {}\n",
-        holder.describe(),
-        ui::bold(&sheet)
+    let advice = format!(
+        "Write the backup key down and keep it somewhere safe, away from this computer. It's the way back if {} is lost.",
+        holder.describe()
     );
+    let question = "Type its last four characters to show you've written it down:";
+    let mismatch = "That doesn't match. Check what you wrote.";
+    eprintln!("\n{advice}\n\n    {}\n", ui::bold(&sheet));
+    let mut printed = format!("{advice}\n\n    {sheet}\n\n");
     loop {
-        let typed = prompt::hidden("Type its last four characters to show you've written it down:")?;
+        let typed = prompt::hidden(question)?;
+        printed += &format!("{question} \n");
         if typed.trim().eq_ignore_ascii_case(sheet::last_group(&sheet)) {
             break;
         }
-        eprintln!("{}", ui::yellow("That doesn't match. Check what you wrote."));
+        eprintln!("{}", ui::yellow(mismatch));
+        printed += &format!("{mismatch}\n");
     }
-    eprint!("\x1b[5A\x1b[J");
+    prompt::erase(&printed);
     ui::done("the backup key is written down");
     Ok(())
 }

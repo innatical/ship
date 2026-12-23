@@ -12,8 +12,6 @@ name = "innship"
 path = "src/main.rs"
 
 [dependencies]
-anstream = "1"
-anstyle = "1"
 anyhow.workspace = true
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 base64.workspace = true
@@ -21,7 +19,7 @@ chacha20poly1305.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
 innship-core.workspace = true
-rpassword = "7"
+innterm = { git = "https://github.com/innatical/cli", tag = "v0.1.1" }
 rusty-s3 = "0.12"
 serde.workspace = true
 serde_json.workspace = true
@@ -43,5 +41,6 @@ windows-native-keyring-store = { version = "1", default-features = false }
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
 
 [dev-dependencies]
+anstream = "1"
 innship-core.workspace = true
 innship-update.workspace = true
