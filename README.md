@@ -137,8 +137,8 @@ innship publish --version v1.4.0 --channel beta --from 0.0.0-dev.81          # a
 innship sign file.tar.gz                           # write file.tar.gz.sig
 innship verify file.tar.gz                         # check it
 
-innship innos com.acme.Editor                      # let innaticalOS check that your published AppImages are yours
-innship innos com.acme.Editor dist/*.AppImage      # the same, adding files to a local innos-apps.json
+innship innos com.acme.editor                      # let innaticalOS check that your published AppImages are yours
+innship innos com.acme.editor dist/*.AppImage      # the same, adding files to a local innos-apps.json
 
 innship macos keychain                             # import the certificate into a temporary keychain
 innship macos sign target/Example.app              # codesign with hardened runtime and a timestamp

@@ -29,7 +29,7 @@ struct App {
 pub fn check_id(id: &str) -> Result<()> {
     let plain = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
     if id.len() > 190 || id.split('.').count() < 3 || !id.split('.').all(plain) {
-        bail!("{id:?} should be your domain backwards and a name, like com.acme.Editor");
+        bail!("{id:?} should be your domain backwards and a name, like com.acme.editor");
     }
     Ok(())
 }
@@ -120,7 +120,7 @@ impl List {
 mod tests {
     use super::*;
 
-    const ID: &str = "com.acme.Editor";
+    const ID: &str = "com.acme.editor";
 
     fn files(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| innship_core::sha256_hex(name.as_bytes())).collect()
@@ -130,7 +130,7 @@ mod tests {
     fn lists_files_and_keeps_the_rest() {
         let mut list = List::default();
         list.add(ID, &files(&["1"]), false, None).unwrap();
-        list.add("com.acme.Player", &files(&["p"]), false, None).unwrap();
+        list.add("com.acme.player", &files(&["p"]), false, None).unwrap();
         let mut list = List::parse(Some(&list.to_json())).unwrap();
         assert_eq!(list.add(ID, &files(&["2"]), false, None).unwrap(), 2);
         assert_eq!(list.add(ID, &files(&["2", "3"]), true, None).unwrap(), 2);

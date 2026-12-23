@@ -99,7 +99,7 @@ enum Commands {
     ///
     /// Without files, lists every public release's AppImages and puts the list beside them in storage.
     Innos {
-        /// The app's ID: your domain backwards and a name, such as com.acme.Editor. It should never change.
+        /// The app's ID: your domain backwards and a name, such as com.acme.editor. It should never change.
         id: String,
         /// AppImages to add to the list at --out.
         files: Vec<PathBuf>,
