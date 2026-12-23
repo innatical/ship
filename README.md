@@ -137,6 +137,9 @@ innship publish --version v1.4.0 --channel beta --from 0.0.0-dev.81          # a
 innship sign file.tar.gz                           # write file.tar.gz.sig
 innship verify file.tar.gz                         # check it
 
+innship innos com.acme.Editor                      # let innaticalOS check that your published AppImages are yours
+innship innos com.acme.Editor dist/*.AppImage      # the same, adding files to a local innos-apps.json
+
 innship macos keychain                             # import the certificate into a temporary keychain
 innship macos sign target/Example.app              # codesign with hardened runtime and a timestamp
 innship macos notarize example-app-macos.dmg       # notarize, staple and check
@@ -145,6 +148,12 @@ innship macos notarize example-app-macos.dmg       # notarize, staple and check
 Every change also rewrites `index.json`, a signed list of every public release and the channels it has been on.
 
 Clients only move forward, so `publish` and `promote` refuse to move a channel to an older release or a pre-release onto `stable` unless you pass `--force`. Revoking is the way to take a release back: clients on a revoked version move to their channel's release even when it's older. Add `--github-release <tag>` to `publish` to attach the files and signed manifest to a GitHub release too. The manifest is attached as `<name>-manifest.json`, so several projects can share one GitHub release.
+
+### AppImages on innaticalOS
+
+innaticalOS checks who made an AppImage by asking the website it names, at `/.well-known/innos-apps.json`. Run `innship innos <id>` after publishing to write that list beside `index.json`, then serve it or redirect to it from that address. It lists the AppImages of every public release that isn't revoked, so run it after `revoke` too. If you publish some other way, name the files and innship adds them to a local `innos-apps.json` instead.
+
+`--sign` also signs each file with `INNSHIP_SIGNING_KEY`. From then on, innaticalOS only gives an update the app's files when a key it has already seen for the app signed it. After `innship rotate`, that means also signing with the old key until people have updated, so don't use it if you might not have the old key. You can start signing later, but you can't stop. [Verified apps](https://github.com/innatical/os/blob/main/docs/desktop/verified-apps.md) has the rest of the setup.
 
 ## GitHub Action
 

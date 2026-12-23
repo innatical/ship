@@ -324,6 +324,20 @@ impl Releases<'_> {
         Ok(Some(index))
     }
 
+    /// The SHA-256 of every AppImage in a public release that isn't revoked.
+    pub fn app_images(&self) -> Result<Vec<String>> {
+        let index = self.read_index()?.with_context(|| format!("there's no {INDEX} yet"))?;
+        let revoked = index.revocations();
+        Ok(index
+            .releases
+            .iter()
+            .filter(|listed| listed.release.parsed_version().is_ok_and(|v| !revoked.contains(&v)))
+            .flat_map(|listed| &listed.release.files)
+            .filter(|(name, _)| name.ends_with(".AppImage"))
+            .map(|(_, file)| file.sha256.clone())
+            .collect())
+    }
+
     fn write_bytes(&self, key: &str, json: &[u8], secret: &SecretKey, cache: &str) -> Result<Vec<u8>> {
         let signature = secret.sign(self.context, json);
         self.storage
@@ -1237,7 +1251,7 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     rest.len() >= last.len() && rest.ends_with(last)
 }
 
-fn hash(path: &Path) -> Result<FileEntry> {
+pub fn hash(path: &Path) -> Result<FileEntry> {
     let mut file = File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
     let mut hashing = Hashing::new(io::sink());
     let mut buf = vec![0; 1 << 16];
@@ -1382,6 +1396,16 @@ mod tests {
         assert_eq!(index.channels[STABLE], "1.0.0");
         assert_eq!(index.get(&Version::parse("1.0.0").unwrap()).unwrap().channels, ["beta", STABLE]);
         assert!(index.freshness.expires.unwrap() > index.freshness.issued.unwrap());
+    }
+
+    #[test]
+    fn finds_app_images_that_arent_revoked() {
+        let fixture = Fixture::new("app-images");
+        fixture.publish("1.0.0", None).unwrap();
+        fixture.publish("1.1.0", None).unwrap();
+        fixture.publish_private("2.0.0", "testers", "secret").unwrap();
+        fixture.releases().revoke("1.0.0", &fixture.secret).unwrap();
+        assert_eq!(fixture.releases().app_images().unwrap(), [sha256_hex(b"1.1.0")]);
     }
 
     #[test]

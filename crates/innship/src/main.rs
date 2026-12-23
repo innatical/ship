@@ -1,6 +1,7 @@
 mod cloudflare;
 mod config;
 mod github;
+mod innos;
 mod keys;
 mod macos;
 mod manage;
@@ -25,7 +26,7 @@ use innship_core::{INDEX, MANIFEST, PublicKey, SIG, SecretKey};
 use crate::{
     config::Config,
     release::{Publish, Releases, Rotations},
-    storage::Storage,
+    storage::{Body, Storage},
 };
 
 const STYLES: Styles = Styles::styled()
@@ -93,6 +94,21 @@ enum Commands {
         /// The public key, in base64 or as a path. Defaults to public_key in innship.toml.
         #[arg(long)]
         public_key: Option<String>,
+    },
+    /// Lists AppImages in the innos-apps.json a website serves, so innaticalOS can check they're yours.
+    ///
+    /// Without files, lists every public release's AppImages and puts the list beside them in storage.
+    Innos {
+        /// The app's ID: your domain backwards and a name, such as com.acme.Editor. It should never change.
+        id: String,
+        /// AppImages to add to the list at --out.
+        files: Vec<PathBuf>,
+        /// The list to add them to. Defaults to innos-apps.json.
+        #[arg(long, requires = "files")]
+        out: Option<PathBuf>,
+        /// Also signs each one with the signing key. innaticalOS then only accepts updates signed with it.
+        #[arg(long)]
+        sign: bool,
     },
     /// Uploads a release's files and signed manifest, then points a channel at it.
     Publish {
@@ -354,6 +370,42 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("{} isn't signed with that key and context", file.display());
             }
             ui::done(format!("{} is signed", ui::em(file.display())));
+            Ok(())
+        }
+        Commands::Innos { id, files, out, sign } => {
+            innos::check_id(id)?;
+            let key = sign.then(|| config.signing_key(None)).transpose()?;
+            if files.is_empty() {
+                let project = Project::open(&cli, config)?;
+                let files = project.releases().app_images()?;
+                if files.is_empty() {
+                    bail!("there's no public release with an AppImage");
+                }
+                let mut list = innos::List::parse(project.storage.get(innos::LIST)?.as_deref())?;
+                let count = list.add(id, &files, true, key.as_ref())?;
+                project
+                    .storage
+                    .put(innos::LIST, Body::Bytes(&list.to_json()), "application/json", storage::POINTER)?;
+                ui::done(format!("listed {count} AppImages of {}", ui::em(id)));
+                if let Some(url) = &project.config.url {
+                    println!("{}/{}", url.trim_end_matches('/'), innos::LIST);
+                }
+                return Ok(());
+            }
+            let out = out.as_deref().unwrap_or(Path::new(innos::LIST));
+            let before = match fs::read(out) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error).with_context(|| format!("couldn't read {}", out.display())),
+            };
+            let files = files
+                .iter()
+                .map(|file| Ok(release::hash(file)?.sha256))
+                .collect::<Result<Vec<_>>>()?;
+            let mut list = innos::List::parse(before.as_deref())?;
+            let count = list.add(id, &files, false, key.as_ref())?;
+            fs::write(out, list.to_json()).with_context(|| format!("couldn't write {}", out.display()))?;
+            ui::done(format!("{} lists {count} AppImages of {}", ui::em(out.display()), ui::em(id)));
             Ok(())
         }
         Commands::Publish {
