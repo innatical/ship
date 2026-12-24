@@ -154,7 +154,7 @@ Clients only move forward, so `publish` and `promote` refuse to move a channel t
 
 innaticalOS checks who made an AppImage by asking the website it names, at `/.well-known/innos-apps.json`. Run `innship innos <id>` after publishing to write that list beside `index.json`, then serve it or redirect to it from that address. It lists the AppImages of every public release that isn't revoked, so run it after `revoke` too. If you publish some other way, name the files and innship adds them to a local `innos-apps.json` instead.
 
-`--sign` also signs each file with `INNSHIP_SIGNING_KEY`. From then on, innaticalOS only gives an update the app's files when a key it has already seen for the app signed it. After `innship rotate`, that means also signing with the old key until people have updated, so don't use it if you might not have the old key. You can start signing later, but you can't stop. [Verified apps](https://github.com/innatical/os/blob/main/docs/desktop/verified-apps.md) has the rest of the setup.
+`--sign` also signs each file with `INNSHIP_SIGNING_KEY`. From then on, innaticalOS only gives an update the app's files when a key it has already seen for the app signed it. After `innship rotate`, that means also signing with the old key until people have updated, so don't use it if you might not have the old key. You can start signing later, but you can't stop. [Verified apps](https://github.com/innatical/os/blob/main/docs/apps/verified-apps.md) has the rest of the setup.
 
 ### Sharing your Developer ID certificate
 
@@ -330,32 +330,15 @@ let updater = updater
 
 Apps that install updates their own way call `newest()` for the release, `update()` for one of its files and `download()` to fetch it checked against its signed hash. `releases()` returns the whole list, for example to offer a choice of versions.
 
-Give the updater a state directory with `.state_dir()` and it remembers the newest pointer it has trusted, refusing older ones a mirror or attacker might replay. Give it the backup public key with `.backup_key()` and it follows key rotations, as described below.
+Give the updater a state directory with `.state_dir()` and it remembers the newest pointer it has trusted, refusing older ones a mirror or attacker might replay. Give it the backup public key with `.backup_key()` and it follows [key rotations](docs/keys.md#pinning-keys-in-builds).
 
 The app replaced is the `.app` bundle on macOS, the AppImage named by `$APPIMAGE` on Linux, and the executable on Windows. The default file for each platform is `<name>-macos.dmg`, `<name>-windows-<arch>.exe` or `<name>-linux-<arch>.AppImage`, and `.asset()` picks another. A build without a version never updates, so development builds stay put.
 
 ## Keys
 
-The signing key lives in CI, and the backup key lives only with you, so a breach of either alone can't take over the project's updates. If CI leaks the signing key, one command retires it:
+The signing key lives in CI, and the backup key lives only with you, so a breach of either alone can't take over the project's updates. If CI leaks the signing key, `innship breach` retires it along with what it published. If the backup key leaks, `innship backup rotate` replaces it.
 
-```sh
-innship breach --since 2026-12-20T14:30Z
-```
-
-It makes a new signing key and stores it for CI, writes a rotation signed with the backup key that drops every release uploaded since the leak, replaces CI's storage credentials, and has CI re-sign what's left. Clients that know the backup key stop trusting the old key as soon as the rotation is written, and trust the new one after a three-day wait.
-
-That wait is what makes a leaked backup key recoverable too. A rotation signed with only the backup key pauses updates until it has waited, and one co-signed by CI's current signing key replaces it before then. So if the backup key leaks, `innship backup rotate` moves to a new one with CI's co-signature, and whoever has the old one can only pause updates for a while.
-
-Rotations are files under `keys/` that never change, and `innship init` protects that prefix in storage where it can, such as with an R2 bucket lock. `innship watch`, run every hour in CI, fails if a rotation appears that you didn't write. [docs/keys.md](docs/keys.md) covers every provider, backing up the backup key, and what to do when something leaks.
-
-The updater looks for new rotations before it trusts anything signed, and remembers the newest keys in its state directory. Builds should pin the current keys, which `innship key --env` prints:
-
-```rust
-let updater = Updater::new("example-app", URL, env!("INNSHIP_PUBLIC_KEY"), "example-app/v1\n")?
-    .backup_key(env!("INNSHIP_BACKUP_PUBLIC_KEY"))?
-    .key_epoch(env!("INNSHIP_KEY_EPOCH").parse().unwrap())
-    .rotation_wait(Duration::from_secs(env!("INNSHIP_ROTATION_WAIT").parse().unwrap()));
-```
+[docs/keys.md](docs/keys.md) covers where each key can go, what to do when one leaks, how to watch for rotations you didn't write, and how to pin the current keys in a build.
 
 ## License
 
