@@ -40,6 +40,8 @@ pub struct Config {
     pub channels: BTreeMap<String, Channel>,
     #[serde(default)]
     pub keys: crate::keys::Keys,
+    #[serde(default)]
+    pub macos: crate::certificate::Macos,
     #[serde(skip)]
     pub dir: PathBuf,
     /// The file this was read from, if any.

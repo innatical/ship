@@ -1,3 +1,4 @@
+mod certificate;
 mod cloudflare;
 mod config;
 mod github;
@@ -181,6 +182,8 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum Macos {
+    /// Gives GitHub repositories this Mac's Developer ID certificate as secrets, each with its own random password.
+    Share(certificate::Share),
     /// Imports the base64 .p12 in INNSHIP_APPLE_CERTIFICATE into a temporary keychain and prints its identity.
     Keychain,
     /// Signs an .app, .dmg or executable with hardened runtime and a secure timestamp.
@@ -622,6 +625,7 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("innship macos runs on macOS");
             }
             match command {
+                Macos::Share(args) => certificate::share(&config.macos, args),
                 Macos::Keychain => macos::keychain(),
                 Macos::Sign {
                     path,

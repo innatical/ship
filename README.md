@@ -140,6 +140,7 @@ innship verify file.tar.gz                         # check it
 innship innos com.acme.editor                      # let innaticalOS check that your published AppImages are yours
 innship innos com.acme.editor dist/*.AppImage      # the same, adding files to a local innos-apps.json
 
+innship macos share acme/editor acme/player        # give repositories your Developer ID certificate
 innship macos keychain                             # import the certificate into a temporary keychain
 innship macos sign target/Example.app              # codesign with hardened runtime and a timestamp
 innship macos notarize example-app-macos.dmg       # notarize, staple and check
@@ -154,6 +155,19 @@ Clients only move forward, so `publish` and `promote` refuse to move a channel t
 innaticalOS checks who made an AppImage by asking the website it names, at `/.well-known/innos-apps.json`. Run `innship innos <id>` after publishing to write that list beside `index.json`, then serve it or redirect to it from that address. It lists the AppImages of every public release that isn't revoked, so run it after `revoke` too. If you publish some other way, name the files and innship adds them to a local `innos-apps.json` instead.
 
 `--sign` also signs each file with `INNSHIP_SIGNING_KEY`. From then on, innaticalOS only gives an update the app's files when a key it has already seen for the app signed it. After `innship rotate`, that means also signing with the old key until people have updated, so don't use it if you might not have the old key. You can start signing later, but you can't stop. [Verified apps](https://github.com/innatical/os/blob/main/docs/desktop/verified-apps.md) has the rest of the setup.
+
+### Sharing your Developer ID certificate
+
+`innship macos share` exports the Developer ID Application certificate and private key from this Mac's keychain and sets them as GitHub Actions secrets with `gh`. Every repository gets its own random password, which isn't shown or saved anywhere else. Run it again after you renew the certificate. If the keychain has several, it asks which one to use, or you can pass its serial number with `--identity`.
+
+```toml
+[macos]
+repos = ["acme/editor", "acme/player"]
+environment = "release"            # optional, a deployment environment to keep the secrets in
+certificate = "APPLE_CERTIFICATE"  # the default; the password goes in APPLE_CERTIFICATE_PASSWORD
+```
+
+Repositories you name on the command line replace that list, and `--env` and `--secret` replace the other two. innship lists what it will replace and asks first. macOS may also ask before it lets the key out. If CI runs an older innship, update it before adding `[macos]`, because versions before this command refuse settings they don't know.
 
 ## GitHub Action
 
