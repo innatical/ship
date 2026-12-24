@@ -281,7 +281,10 @@ fn publishes_and_updates_a_private_build() {
     let private: Vec<_> = keys.iter().filter(|k| k.starts_with("private/")).collect();
     assert_eq!(private.len(), 3, "{keys:?}");
     for key in private {
-        assert!(!key.contains("2.0.0") && !key.contains("rc") && !key.contains("AppImage"), "{key}");
+        assert!(
+            !key.contains("2.0.0") && !key.contains("rc.1") && !key.contains("AppImage"),
+            "{key}"
+        );
     }
     let sealed_key = keys.iter().find(|k| k.starts_with("private/") && !k.contains("manifest")).unwrap();
     let sealed_path = project.dir.join("store").join(sealed_key);

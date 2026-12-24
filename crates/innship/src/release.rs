@@ -276,6 +276,8 @@ fn now() -> u64 {
 fn random_id() -> Result<String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    // Keeps the id from starting with "-", which commands would take as an option.
+    bytes[0] &= 0x7f;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -1354,6 +1356,14 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn ids_never_look_like_options() {
+        for _ in 0..2000 {
+            let id = random_id().unwrap();
+            assert!(valid_build_id(&id) && id.starts_with(|c: char| c.is_ascii_alphanumeric()), "{id}");
         }
     }
 
