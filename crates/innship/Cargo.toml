@@ -3,7 +3,7 @@ name = "innship"
 description = "innship: sign, publish, promote and revoke releases of self-updating apps, and sign and notarize them for macOS."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
 
@@ -19,7 +19,7 @@ chacha20poly1305.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
 innship-core.workspace = true
-innterm = { git = "https://github.com/innatical/cli", tag = "v0.1.1" }
+innterm = { git = "https://github.com/innatical/cli", branch = "main" }
 rusty-s3 = "0.12"
 serde.workspace = true
 serde_json.workspace = true

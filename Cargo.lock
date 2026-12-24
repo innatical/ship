@@ -910,7 +910,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1348,7 +1348,7 @@ dependencies = [
 [[package]]
 name = "innterm"
 version = "0.1.1"
-source = "git+https://github.com/innatical/cli?tag=v0.1.1#04850ecc327ff8de6a9cc50a089d5eaf3b97eef6"
+source = "git+https://github.com/innatical/cli?branch=main#68b1cc15d180167eeca38268b04905dd9a737b46"
 dependencies = [
  "anstream",
  "anstyle",
@@ -2208,7 +2208,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2265,7 +2265,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2667,7 +2667,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
