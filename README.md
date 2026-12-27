@@ -1,14 +1,12 @@
 # innship
 
-innship releases desktop apps that update themselves. It signs each release with a post-quantum key, uploads it to S3-compatible storage, and moves release channels forward, sideways or back. It also signs and notarizes macOS apps, so one tool covers a release from the build to the user's machine.
+innship releases desktop apps that update themselves. It signs each release with a post-quantum key, uploads it to S3-compatible storage, and moves release channels to it. It also signs and notarizes macOS apps.
 
-The repository has three crates:
-
-- `innship` is the `innship` command line tool.
-- `innship-update` is the client library an app uses to update itself.
-- `innship-core` holds the release format both of them share.
-
-The release format is described in [docs/manifest.md](docs/manifest.md).
+| Crate | What it is |
+| --- | --- |
+| `innship` | The command line tool |
+| `innship-update` | The client library an app uses to update itself |
+| `innship-core` | The [release format](docs/manifest.md) both of them share |
 
 ## Install
 
@@ -24,9 +22,18 @@ cargo install --locked --git https://github.com/innatical/ship innship
 innship init
 ```
 
-`init` makes the project's two keys and puts each where it belongs. The signing key goes wherever CI reads its secrets, such as GitHub Actions secrets or a 1Password vault, without ever touching your disk. The backup key, which can retire a leaked signing key, stays with you, such as in 1Password or the system keychain, and you write it down once. Then `init` writes `innship.toml`, and on GitHub, workflows to re-sign releases and to watch the keys. [docs/keys.md](docs/keys.md) covers every option.
+`init` makes the project's two keys and writes `innship.toml`. On GitHub, it also adds workflows to re-sign releases and to watch the keys.
 
-To do it by hand instead, make each key with `innship keygen --out innship.key --public example-app.pub`, store the signing key as the CI secret `INNSHIP_SIGNING_KEY`, keep the backup key away from CI, and write `innship.toml` yourself:
+- **The signing key** goes wherever CI reads its secrets, such as GitHub Actions secrets, without ever touching your disk.
+- **The backup key** can retire a leaked signing key. It stays with you, such as in 1Password or the system keychain, and you write it down once.
+
+[docs/keys.md](docs/keys.md) covers every option.
+
+### By hand
+
+1. Make each key with `innship keygen --out innship.key --public example-app.pub`.
+2. Store the signing key as the CI secret `INNSHIP_SIGNING_KEY`, and keep the backup key away from CI.
+3. Write `innship.toml`:
 
 ```toml
 name = "example-app"
@@ -46,7 +53,15 @@ linux-x86_64 = "example-app-linux-x86_64.AppImage"
 linux-aarch64 = "example-app-linux-aarch64.AppImage"
 ```
 
-Three settings are optional. `lifetime = "30d"` makes channel pointers and the release list expire unless `innship refresh` re-signs them, so a mirror can't keep serving a stale release forever. `backup_key` names the backup public key, which can move the project to a new signing key. A channel can include others, so it also takes their releases when they're newer:
+| Setting | What it is |
+| --- | --- |
+| `context` | Mixed into every signature so they only verify for this project. **Never change it** |
+| `public_key` | The key itself, or a path relative to `innship.toml` |
+| `url` | Where `storage` is served publicly |
+| `[s3]` `endpoint` | The standard S3 endpoint for the region if you leave it out |
+| `[assets]` | The files every release needs. `innship publish` refuses a release that's missing any |
+
+These are optional:
 
 ```toml
 lifetime = "30d"
@@ -56,7 +71,11 @@ backup_key = "example-app-backup.pub"
 includes = ["stable"]
 ```
 
-`context` is mixed into every signature so they only verify for this project. Pick it once and never change it. `public_key` can be the key itself or a path relative to `innship.toml`. `url` is where `storage` is served publicly. When `[assets]` is set, `innship publish` refuses a release that's missing any of them. Without an `[s3]` endpoint, innship uses the standard S3 endpoint for the configured region.
+| Setting | What it does |
+| --- | --- |
+| `lifetime` | Makes channel pointers and the release list expire unless `innship refresh` re-signs them, so a mirror can't keep serving a stale release |
+| `backup_key` | Names the backup public key, which can move the project to a new signing key |
+| `includes` | Makes a channel also take other channels' releases when they're newer |
 
 ### Chunked files
 
@@ -66,7 +85,9 @@ Big files that change a little from one release to the next, such as disk images
 chunked = ["*.squashfs"]
 ```
 
-`innship publish` splits each matching file into chunks of about 512 KB, cut by its content, and uploads only the chunks storage doesn't already have. The release's manifest points at the file's chunk list instead of a copy of the file. A client that has an older copy passes it to `download_reusing`, which rebuilds the new file from the chunks the old one shares with it and downloads only the rest. Chunked files aren't attached to GitHub releases, and private builds can't have them.
+- `innship publish` splits each matching file into chunks of about 512 KB and uploads only the ones storage doesn't already have.
+- A client passes its older copy to `download_reusing`, which downloads only the chunks that changed.
+- Chunked files aren't attached to GitHub releases, and private builds can't have them.
 
 ### Several projects in one file
 
@@ -90,7 +111,18 @@ name = "example-installer"
 macos = "example-installer-macos.dmg"
 ```
 
-A project is stored under `<storage>/<id>` and served from `<url>/<id>`, unless it sets its own `storage` and `url`. Its `name` defaults to its id and its `context` to `<name>/v1\n`. It can also set its own `lifetime`, and its `[assets]` and `[channels]` add to those at the top of the file. Commands that work on one project, such as `publish`, `promote` and `revoke`, need `--project installer` or `INNSHIP_PROJECT=installer`. `status`, `refresh` and the key commands go through every project unless `--project` picks one.
+| A project's | Defaults to |
+| --- | --- |
+| `storage`, `url` | `<storage>/<id>` and `<url>/<id>` |
+| `name` | Its id |
+| `context` | `<name>/v1\n` |
+| `lifetime` | The one at the top of the file |
+| `[assets]`, `[channels]` | The ones at the top of the file. Its own are added to those |
+
+- `publish`, `promote` and `revoke` work on one project, so they need `--project installer` or `INNSHIP_PROJECT=installer`.
+- `status`, `refresh` and the key commands go through every project unless `--project` picks one.
+
+### Secrets
 
 Secrets only come from the environment:
 
@@ -110,7 +142,7 @@ Secrets only come from the environment:
 | `INNSHIP_APPLE_API_KEY`, `INNSHIP_APPLE_API_KEY_ID`, `INNSHIP_APPLE_API_ISSUER` | An App Store Connect API key for notarization, as the `.p8` contents or a path |
 | `INNSHIP_APPLE_NOTARY_PROFILE` | A notarytool keychain profile, instead of the API key |
 
-On your own machine, R2 storage needs no S3 credentials. When the S3 endpoint is an R2 one and `AWS_ACCESS_KEY_ID` isn't set, innship reaches the bucket through the Cloudflare API instead, with `CLOUDFLARE_API_TOKEN` or else the account you're signed in to with `wrangler login`. That way `innship status`, `rotate` and the other commands work without a key in your shell. The Cloudflare API takes files up to 300 MiB, so publishing bigger files still needs S3 credentials.
+**On your own machine, R2 storage needs no S3 credentials.** Without `AWS_ACCESS_KEY_ID`, innship reaches an R2 bucket through the Cloudflare API, with `CLOUDFLARE_API_TOKEN` or your `wrangler login`. That API takes files up to 300 MiB, so publishing bigger ones still needs S3 credentials.
 
 ## Commands
 
@@ -146,19 +178,32 @@ innship macos sign target/Example.app              # codesign with hardened runt
 innship macos notarize example-app-macos.dmg       # notarize, staple and check
 ```
 
-Every change also rewrites `index.json`, a signed list of every public release and the channels it has been on.
-
-Clients only move forward, so `publish` and `promote` refuse to move a channel to an older release or a pre-release onto `stable` unless you pass `--force`. Revoking is the way to take a release back: clients on a revoked version move to their channel's release even when it's older. Add `--github-release <tag>` to `publish` to attach the files and signed manifest to a GitHub release too. The manifest is attached as `<name>-manifest.json`, so several projects can share one GitHub release.
+- **To take a release back, revoke it.** Clients on a revoked version move to their channel's release even when it's older. Otherwise they only move forward.
+- `publish` and `promote` refuse to move a channel to an older release, or a pre-release onto `stable`, unless you pass `--force`.
+- `publish --github-release <tag>` also attaches the files and signed manifest to a GitHub release. The manifest is named `<name>-manifest.json`, so several projects can share one release.
+- Every change also rewrites `index.json`, a signed list of every public release and the channels it has been on.
 
 ### AppImages on innaticalOS
 
-innaticalOS checks who made an AppImage by asking the website it names, at `/.well-known/innos-apps.json`. Run `innship innos <id>` after publishing to write that list beside `index.json`, then serve it or redirect to it from that address. It lists the AppImages of every public release that isn't revoked, so run it after `revoke` too. If you publish some other way, name the files and innship adds them to a local `innos-apps.json` instead.
+innaticalOS checks who made an AppImage by asking the website it names, at `/.well-known/innos-apps.json`.
 
-`--sign` also signs each file with `INNSHIP_SIGNING_KEY`. From then on, innaticalOS only gives an update the app's files when a key it has already seen for the app signed it. After `innship rotate`, that means also signing with the old key until people have updated, so don't use it if you might not have the old key. You can start signing later, but you can't stop. [Verified apps](https://github.com/innatical/os/blob/main/docs/apps/verified-apps.md) has the rest of the setup.
+1. Run `innship innos <id>` after every `publish` and `revoke`. It writes the list beside `index.json`, with the AppImages of every public release that isn't revoked.
+2. Serve the list from that address, or redirect to it.
+
+If you publish some other way, name the files and innship adds them to a local `innos-apps.json` instead.
+
+`--sign` also signs each file with `INNSHIP_SIGNING_KEY`. innaticalOS then only gives an update the app's files if a key it has already seen for the app signed it.
+
+- **You can start signing later, but you can't stop.**
+- After `innship rotate`, you also have to sign with the old key until people have updated. Don't use `--sign` if you might not have it.
+
+[Verified apps](https://github.com/innatical/os/blob/main/docs/apps/verified-apps.md) has the rest of the setup.
 
 ### Sharing your Developer ID certificate
 
-`innship macos share` exports the Developer ID Application certificate and private key from this Mac's keychain and sets them as GitHub Actions secrets with `gh`. Every repository gets its own random password, which isn't shown or saved anywhere else. Run it again after you renew the certificate. If the keychain has several, it asks which one to use, or you can pass its serial number with `--identity`.
+`innship macos share` exports the Developer ID Application certificate and private key from this Mac's keychain and sets them as GitHub Actions secrets with `gh`. Run it again after you renew the certificate.
+
+If the keychain has several, it asks which one to use, or you can pass a serial number with `--identity`. Every repository gets its own random password, which isn't shown or saved anywhere else.
 
 ```toml
 [macos]
@@ -167,7 +212,9 @@ environment = "release"            # optional, a deployment environment to keep 
 certificate = "APPLE_CERTIFICATE"  # the default; the password goes in APPLE_CERTIFICATE_PASSWORD
 ```
 
-Repositories you name on the command line replace that list, and `--env` and `--secret` replace the other two. innship lists what it will replace and asks first. macOS may also ask before it lets the key out. If CI runs an older innship, update it before adding `[macos]`, because versions before this command refuse settings they don't know.
+On the command line, repositories replace that list, and `--env` and `--secret` replace the other two. innship lists what it will replace and asks first.
+
+If CI runs an older innship, update it before adding `[macos]`, because older versions refuse settings they don't know.
 
 ## GitHub Action
 
@@ -276,14 +323,17 @@ Build the app with `APP_VERSION` so it knows its own version, for example with `
 
 ## Private releases
 
-A private build is served from the same public storage, but encrypted, so only users your backend approves can install it. `innship publish --private` encrypts every file with a key derived from `INNSHIP_CONTENT_SECRET` and stores it under an opaque path, and channels marked `private = true` in `innship.toml` are always published this way:
+A private build is served from the same public storage, but encrypted, so only users your backend approves can install it. Publish one with `innship publish --private`, or mark a channel as always private:
 
 ```toml
 [channels.testers-q7x2]
 private = true
 ```
 
-Make the secret with `innship keygen --content` and give it to CI and to your backend. The backend decides who may have a build and returns its key, and the app hands the updater a key provider that asks for it:
+1. Make a secret with `innship keygen --content`.
+2. Give it to CI as `INNSHIP_CONTENT_SECRET`, and to your backend.
+3. Have the backend decide who may have a build, and return its key.
+4. Give the updater a key provider that asks for it:
 
 ```rust
 let updater = updater.channel("testers-q7x2").key_provider(|request| {
@@ -316,11 +366,29 @@ fn update() -> Result<(), innship_update::Error> {
 }
 ```
 
-`check` reads the signed pointer for the channel, which is `stable` unless you call `.channel()`. `prepare` downloads the release file for this platform, checks its size and SHA-256 and stages it beside the app. On macOS it takes the `.app` out of a `.dmg` or `.zip` and, when you set `.team()`, checks that it's signed by that Developer ID team. `apply` swaps the update in and starts it with `--updated`, so a single-instance app knows not to hand off to the copy that's quitting. Call `tidy` on start to remove what the last update left behind, since Windows can't delete a running executable.
+| Call | What it does |
+| --- | --- |
+| `tidy` | Removes what the last update left behind, since Windows can't delete a running executable. Call it on start |
+| `check` | Reads the signed pointer for the channel, which is `stable` unless you call `.channel()` |
+| `prepare` | Downloads the file for this platform, checks its size and SHA-256, and stages it beside the app |
+| `apply` | Swaps the update in and starts it with `--updated`, so a single-instance app knows not to hand off to the copy that's quitting |
+
+On macOS, `prepare` takes the `.app` out of a `.dmg` or `.zip`. With `.team()`, it also checks that the app is signed by that Developer ID team.
+
+| Platform | What's replaced | Default file |
+| --- | --- | --- |
+| macOS | The `.app` bundle | `<name>-macos.dmg` |
+| Windows | The executable | `<name>-windows-<arch>.exe` |
+| Linux | The AppImage named by `$APPIMAGE` | `<name>-linux-<arch>.AppImage` |
+
+- `.asset()` picks another file.
+- A build without a version never updates, so development builds stay put.
+- `.state_dir()` remembers the newest pointer the app has trusted, and refuses older ones that a mirror or attacker might replay.
+- `.backup_key()` makes it follow [key rotations](docs/keys.md#pinning-keys-in-builds).
 
 ### Requirements and the release list
 
-A release can require versions of things on the machine with `--requires name=version`, and carry signed details with `--meta name=value`. A client says what it has with `.provides()` and can filter on anything else with `.accept()`. When the channel's release doesn't qualify, the client searches the release list for the newest one on the channel that does, so older machines keep getting the updates they can run:
+A release can require versions of things on the machine with `--requires name=version`, and carry signed details with `--meta name=value`. A client says what it has with `.provides()`, and can filter on anything else with `.accept()`:
 
 ```rust
 let updater = updater
@@ -328,17 +396,25 @@ let updater = updater
     .accept(|release| release.meta.get("protocol").and_then(|p| p.as_u64()).is_some_and(|p| (2..=4).contains(&p)));
 ```
 
-Apps that install updates their own way call `newest()` for the release, `update()` for one of its files and `download()` to fetch it checked against its signed hash. `releases()` returns the whole list, for example to offer a choice of versions.
+When the channel's release doesn't qualify, the client picks the newest one on the channel that does, so older machines keep getting updates they can run.
 
-Give the updater a state directory with `.state_dir()` and it remembers the newest pointer it has trusted, refusing older ones a mirror or attacker might replay. Give it the backup public key with `.backup_key()` and it follows [key rotations](docs/keys.md#pinning-keys-in-builds).
+Apps that install updates their own way can use these:
 
-The app replaced is the `.app` bundle on macOS, the AppImage named by `$APPIMAGE` on Linux, and the executable on Windows. The default file for each platform is `<name>-macos.dmg`, `<name>-windows-<arch>.exe` or `<name>-linux-<arch>.AppImage`, and `.asset()` picks another. A build without a version never updates, so development builds stay put.
+| Call | What it does |
+| --- | --- |
+| `newest()` | Finds the release |
+| `update()` | Picks one of its files |
+| `download()` | Fetches that file and checks it against its signed hash |
+| `releases()` | Returns the whole list, for example to offer a choice of versions |
 
 ## Keys
 
-The signing key lives in CI, and the backup key lives only with you, so a breach of either alone can't take over the project's updates. If CI leaks the signing key, `innship breach` retires it along with what it published. If the backup key leaks, `innship backup rotate` replaces it.
+The signing key lives in CI, and the backup key lives only with you. A breach of either alone can't take over the project's updates.
 
-[docs/keys.md](docs/keys.md) covers where each key can go, what to do when one leaks, how to watch for rotations you didn't write, and how to pin the current keys in a build.
+- **If the signing key leaks,** run `innship breach`. It retires the key along with what it published.
+- **If the backup key leaks,** run `innship backup rotate` to replace it.
+
+[docs/keys.md](docs/keys.md) has the details, including how to watch for rotations you didn't write.
 
 ## License
 

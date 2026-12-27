@@ -1,12 +1,17 @@
 # Private releases
 
-A private build is a release that only some users can install. Its files are encrypted and served from the same public storage and CDN as every other release, and the app's own backend decides who gets the key. The backend never serves the files themselves.
+A private build is a release that only some users can install. Its files are encrypted and served from the same public storage as every other release, and the app's own backend decides who gets the key.
 
 ## Threat model
 
-Anyone can download a private build's files, but they're ciphertext. The 32-byte key that opens a build comes only from your backend, which checks whatever it wants first, such as the user's sign-in, plan or tester list. The release signature works exactly as it does for public releases, so a client still installs only builds you signed, and the key only adds confidentiality.
+Anyone can download a private build's files, but they're ciphertext. The 32-byte key comes only from your backend, which can check the user's sign-in, plan or tester list first. Builds are signed like public releases, so a client still installs only ones you signed.
 
-There are limits. Someone who was given a build's key can keep it and share it, so treat a build as public to everyone you ever gave its key to. The sizes and upload times of private files are visible to anyone who can see the storage. A channel pointer and a build's manifest are signed but not encrypted, so anyone who knows their URLs can read the version and the file names: give private channels unguessable names such as `testers-q7x2`, and don't let the bucket list its contents publicly. Whoever holds `INNSHIP_CONTENT_SECRET` can derive the key of every private build, past and future, so keep it as carefully as the signing key.
+**What it doesn't protect:**
+
+- **A key can be shared.** Treat a build as public to everyone you ever gave its key to.
+- **The content secret opens everything.** Whoever holds `INNSHIP_CONTENT_SECRET` can derive the key of every private build, past and future. Keep it as carefully as the signing key.
+- **Versions and file names aren't encrypted.** Anyone who knows the URL of a channel pointer or a manifest can read them. Give private channels unguessable names such as `testers-q7x2`, and don't let the bucket list its contents publicly.
+- **Sizes and upload times** are visible to anyone who can see the storage.
 
 ## Publishing
 
@@ -30,11 +35,17 @@ Each private build gets a random build id, 16 random bytes in base64url without 
 <prefix>/private/<build>/manifest.json.sig
 ```
 
-File ids are random in the same way, so the storage layout shows neither versions nor file names. Private builds can't be attached to a GitHub release, since that would publish them unencrypted.
+File ids are random in the same way, so the storage layout shows neither versions nor file names.
 
-`promote`, `revoke` and `status` work on private builds too. `innship promote` takes a version or a build id. Revoking a version revokes its public release and its private builds. A channel on a public release only falls back to public releases, while a private channel can fall back to either. `innship publish` and `innship promote` refuse to put a private build on `stable` without `--force`, since most of its clients won't have a key.
+`promote`, `revoke` and `status` work on private builds too:
 
-To release a private build to everyone, publish the same version again without `--private`. Its public release then takes precedence wherever the version is named, while the private build stays where it is.
+- `innship promote` takes a version or a build id.
+- Revoking a version revokes its public release and its private builds.
+- A channel on a public release only falls back to public releases. A private channel can fall back to either.
+- `publish` and `promote` refuse to put a private build on `stable` without `--force`, since most of its clients won't have a key.
+- Private builds can't be attached to a GitHub release, since that would publish them unencrypted.
+
+**To release a private build to everyone,** publish the same version again without `--private`. The public release then takes precedence wherever the version is named.
 
 `innship content-key <build id or version>` prints a build's key in base64url, which is handy for checking a backend.
 
@@ -66,7 +77,9 @@ A private build's manifest has a `build` field, and each file carries how it's s
 }
 ```
 
-The top-level `sha256` and `size` describe the plaintext, and those under `encrypted` describe the stored ciphertext. `path` is relative to the storage prefix and always lies inside `private/<build>/`. A manifest with a `build` must have every file encrypted, and one without must have none.
+- The top-level `sha256` and `size` describe the plaintext, and those under `encrypted` describe the stored ciphertext.
+- `path` is relative to the storage prefix and always lies inside `private/<build>/`.
+- A manifest with a `build` must have every file encrypted, and one without must have none.
 
 ## Key derivation
 
@@ -93,19 +106,38 @@ Each file is encrypted on its own with XChaCha20-Poly1305 and the build's key, i
 
 - The plaintext is split into 65536-byte chunks. The last chunk holds the remainder and may be shorter, or full when the size is a multiple of 65536. An empty file is one empty chunk.
 - Each chunk is sealed with no associated data, and its 16-byte tag follows its ciphertext. The file is the sealed chunks one after another, so it's the plaintext size plus 16 bytes per chunk.
-- Chunk `i`, counting from 0, uses the 24-byte nonce `prefix || i || last`. `prefix` is the file's 19 random bytes from the manifest's `nonce`, `i` is a 32-bit big-endian counter, and `last` is one byte, `0x01` for the final chunk and `0x00` for the others.
+- Chunk `i`, counting from 0, uses the 24-byte nonce `prefix || i || last`:
 
-A reader takes 65552-byte sealed chunks while more data follows them, and opens whatever remains at the end, which must be 16 to 65552 bytes, as the last chunk. Because the counter and the last flag are in the nonce, a reordered, dropped, truncated or extended file fails to authenticate.
+| Part | Size | What it is |
+| --- | --- | --- |
+| `prefix` | 19 bytes | The file's random bytes from the manifest's `nonce` |
+| `i` | 4 bytes | A 32-bit big-endian counter |
+| `last` | 1 byte | `0x01` for the final chunk and `0x00` for the others |
+
+A reader takes 65552-byte sealed chunks while more data follows them, and opens what remains as the last chunk. That must be 16 to 65552 bytes. Because the counter and the last flag are in the nonce, a reordered, dropped, truncated or extended file fails to authenticate.
 
 Test vector: with the key above and the prefix `a0a1a2…b2` (the bytes 0xa0 to 0xb2), the five-byte plaintext `0001020304` encrypts to `39bbdd650799f8f6d6539821d7a70f20c40f7e8bfa`. More vectors, made with an independent implementation, are in `testdata/private/vectors.json`.
 
 ## What the client does
 
-`check()` reads the signed channel pointer as usual and needs no key. `prepare()` calls the key provider with the app's name, the channel, the version and the build id, then downloads the file, decrypting it as it streams to disk. It checks the ciphertext's size and SHA-256 against the manifest, opens the last chunk, and checks the plaintext's size and SHA-256 before staging the update. Any failure removes the partial file and returns an error.
+`check()` reads the signed channel pointer as usual and needs no key. `prepare()` then:
+
+1. calls the key provider with the app's name, the channel, the version and the build id;
+2. downloads the file, decrypting it as it streams to disk;
+3. checks the ciphertext's size and SHA-256 against the manifest, and opens the last chunk;
+4. checks the plaintext's size and SHA-256, and stages the update.
+
+Any failure removes the partial file and returns an error.
 
 ## The backend's part
 
-The backend needs the content secret and the project name, and its own rules about who may have which build. It receives the key provider's request, typically the build id and the version along with the user's credentials, decides whether that user may have the build, and if so returns the 32-byte key from the derivation above. How the request and the key travel is up to the app; base64url is a convenient encoding for the key. The backend never needs to see the build's files.
+The backend needs the content secret, the project name, and its own rules about who may have which build. It never sees the build's files.
+
+1. It receives the key provider's request, typically the build id and version along with the user's credentials.
+2. It decides whether that user may have the build.
+3. If so, it returns the 32-byte key from the derivation above.
+
+How the request and the key travel is up to the app. base64url is a convenient encoding for the key.
 
 In Rust:
 

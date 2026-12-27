@@ -1,8 +1,11 @@
 # Key management
 
-A project has two keys. The signing key signs every release, and lives wherever CI reads its secrets. The backup key signs key rotations, and lives with you, somewhere CI can't reach. Neither one alone can take over a project's updates: a leaked signing key can be retired with the backup key, and a leaked backup key can only pause updates until you replace it.
+A project has two keys, and neither one alone can take over its updates.
 
-innship puts each key where it belongs and does the work of a rotation for you. This page explains the commands, how to set up each place a key can go, and what happens when something leaks.
+| Key | What it signs | Where it lives | If it leaks |
+| --- | --- | --- | --- |
+| Signing key | Every release | Wherever CI reads its secrets | [Retire it](#when-the-signing-key-leaks) with the backup key |
+| Backup key | Key rotations | With you, where CI can't reach it | It can only pause updates until you [replace it](#when-the-backup-key-leaks) |
 
 ## Setting up
 
@@ -16,15 +19,26 @@ innship init
 2. makes the signing key and stores it for CI, without writing it to disk;
 3. makes storage credentials for CI, when `storage_credentials` is set;
 4. protects `keys/` in storage, when `lock` is set;
-5. writes `innship.toml` with both public keys, and on GitHub, a workflow that runs `innship resign` and `innship cosign` when asked, and one that runs `innship watch` every hour.
+5. writes `innship.toml` with both public keys;
+6. on GitHub, adds a workflow that runs `innship resign` and `innship cosign` when asked, and one that runs `innship watch` every hour.
 
-Every question has a flag, so `init` also runs without a terminal: `innship init --name example-app --secrets github --trigger github --storage-credentials r2 --lock r2 --backup 1password --yes`. Settings a provider needs, such as the 1Password vault, can be written in `innship.toml` beforehand.
+Every question has a flag, so `init` also runs without a terminal:
 
-If a project already names keys that nothing has been published with yet, `innship init --replace` makes new ones. It refuses once storage holds a release or a rotation.
+```sh
+innship init --name example-app --secrets github --trigger github --storage-credentials r2 --lock r2 --backup 1password --yes
+```
+
+Write settings a provider needs, such as the 1Password vault, in `innship.toml` beforehand.
+
+If a project already has keys but nothing has been published with them, `innship init --replace` makes new ones. It refuses once storage holds a release or a rotation.
 
 ## Several projects
 
-When one `innship.toml` holds several `[projects]`, as the README describes, they share one signing key and one backup key, and every key command acts on all of them at once. `init` makes one pair of keys, `rotate` and `breach` write a rotation into each project's storage, and CI co-signs and re-signs them all in one job each. `watch`, `status`, `resign` and `cosign` go through each project in turn, and `key` prints the keys they share. Key commands refuse `--project` when they would change keys, so one project can't drift from the rest. The projects must use the same bucket.
+[Projects in one `innship.toml`](../README.md#several-projects-in-one-file) share one signing key and one backup key, and have to use the same bucket.
+
+- `init`, `rotate` and `breach` act on all of them at once, and CI co-signs and re-signs them in one job each.
+- `watch`, `status`, `resign` and `cosign` go through each project in turn.
+- Commands that change keys refuse `--project`, so one project can't drift from the rest.
 
 ## How rotations are signed
 
@@ -35,11 +49,16 @@ Every rotation is signed with the backup key. What else signs it decides when cl
 | The backup key and the current signing key | `innship rotate`, `innship backup rotate` | Follow it at once. |
 | Only the backup key | `innship breach`, and `--backup-only` | Stop trusting the old signing key at once, and trust the new keys once the rotation has waited, three days unless `wait` says otherwise. Until then they get no updates. |
 
-You never hold the signing key, so innship drafts the rotation under `drafts/` in storage, signed with the backup key, and starts `innship cosign` in CI to add the signing key's signature. CI only co-signs a draft the current backup key signed, for the next epoch.
+You never hold the signing key, so CI adds its signature:
 
-A rotation signed with only the backup key can be replaced while it waits by one signed with both keys, as long as that one is signed with the keys from before it. That's what makes a leaked backup key recoverable: whoever has it can only write a rotation signed with the backup key, which pauses updates for the wait, and you replace it, and the leaked backup key with it, by running `innship backup rotate`. Clients go with the replacement as long as they see it before the wait is over.
+1. innship drafts the rotation under `drafts/` in storage, signed with the backup key.
+2. It starts `innship cosign` in CI, which co-signs it. CI only accepts a draft for the next epoch, signed by the current backup key.
 
-As far as innship can tell, whoever can start CI jobs that read its secrets holds the signing key. Protect that the way you would the key itself, such as with a deployment environment that needs approval.
+**Whoever can start CI jobs that read its secrets effectively holds the signing key.** Protect that the way you would the key itself, such as with a deployment environment that needs approval.
+
+### Why a leaked backup key is recoverable
+
+Someone with only the backup key can only write a rotation that waits. While it does, updates are paused, and a rotation signed with both of the earlier keys can replace it. `innship backup rotate` writes that one and replaces the leaked key with it. Clients go with the replacement as long as they see it before the wait is over.
 
 ## When the signing key leaks
 
@@ -50,16 +69,27 @@ innship breach --since 2026-12-20T14:30Z
 Give `--since` the earliest time the key could have leaked. `breach` shows what it's going to do and asks first. Then it:
 
 1. makes a new signing key and stores it for CI;
-2. writes a rotation to the new key, signed with only the backup key since the old signing key can't be trusted, listing every release uploaded before `--since`;
+2. writes a rotation to the new key, signed with only the backup key, listing every release uploaded before `--since`;
 3. makes new storage credentials for CI and revokes every other set innship made;
 4. makes sure `keys/` is protected in storage;
 5. starts `innship resign` in CI and waits for it.
 
-Clients that know the backup key stop trusting the old key as soon as the rotation is written, and trust the new one once the rotation has waited. `resign` re-signs the releases the rotation kept with the new key right away, revokes the rest, and moves channels back off them, so updates flow again as soon as the wait is over. The upload times come from storage itself, so whoever had the old key can't make a release look older than it is.
+`resign` re-signs the releases the rotation kept, revokes the rest, and moves channels back off them. The upload times come from storage itself, so whoever had the old key can't make a release look older than it is.
 
-At the end, `breach` lists what it couldn't do for you, such as replacing other secrets CI held. Commit `innship.toml` afterwards, since it now expects the new key epoch.
+Clients that know the backup key stop trusting the old key as soon as the rotation is written. Updates flow again once the wait is over.
 
-`innship rotate` moves to a new signing key on a schedule. CI co-signs it with the current key, so clients follow it at once. It keeps every release and the storage credentials unless you pass `--revoke-since` or `--credentials`. With `--to` it moves to a key you made elsewhere, and leaves storing it to you. If the signing key is lost rather than leaked, `--backup-only` rotates without it, with the wait.
+**Afterwards,** commit `innship.toml`, since it now expects the new key epoch. Then do what `breach` lists at the end, such as replacing other secrets CI held.
+
+### Changing the signing key on a schedule
+
+`innship rotate` moves to a new signing key. CI co-signs it with the current one, so clients follow it at once. It keeps every release and the storage credentials.
+
+| Option | What it does |
+| --- | --- |
+| `--revoke-since` | Also revokes releases uploaded since then |
+| `--credentials` | Also replaces the storage credentials |
+| `--to` | Moves to a key you made elsewhere, and leaves storing it to you |
+| `--backup-only` | Rotates without the signing key, with the wait. Use it if the key is lost rather than leaked |
 
 ## Looking after the backup key
 
@@ -70,13 +100,24 @@ At the end, `breach` lists what it couldn't do for you, such as replacing other 
 | `innship backup restore` | Stores the backup key from its sheet, or from `INNSHIP_BACKUP_KEY` with `--from-env`. |
 | `innship backup rotate` | Moves the project to a new backup key, signed with the old one and co-signed by CI. |
 
-Keep the written sheet somewhere safe and away from your computer. It's how you get back in if the place the backup key is stored is lost. The last four characters are a checksum, so a mistyped sheet is caught rather than restoring the wrong key.
+**Keep the written sheet somewhere safe and away from your computer.** It's how you get back in if the place the backup key is stored is lost. The last four characters are a checksum, so a mistyped sheet is caught.
 
-If the backup key is lost and you have no sheet, the signing key still works. Make a new backup key with `innship keygen`, set it as `backup_key`, and release a build that pins it. Clients pick it up as they update.
+### When the backup key is lost
 
-If the backup key leaks, run `innship backup rotate`. CI co-signs a rotation to a new backup key, and the leaked one can't sign anything after it. If whoever has it already wrote a rotation, clients have stopped updating, and your rotation replaces theirs as long as it's written before their wait is over. `innship watch` exists to tell you in time.
+If you have no sheet either, the signing key still works:
 
-If both keys leak, nothing in storage can help. Release a build that pins new keys, and ask users to reinstall if they can't update.
+1. Make a new backup key with `innship keygen`, and set it as `backup_key`.
+2. Release a build that pins it. Clients pick it up as they update.
+
+### When the backup key leaks
+
+Run `innship backup rotate`. The leaked key can't sign anything after it.
+
+If whoever has it already wrote a rotation, clients have stopped updating. Yours replaces theirs **as long as it's written before their wait is over**, and [`innship watch`](#watching) exists to tell you in time.
+
+### When both leak
+
+Nothing in storage can help. Release a build that pins new keys, and ask users to reinstall if they can't update.
 
 ## Watching
 
@@ -84,11 +125,18 @@ If both keys leak, nothing in storage can help. Release a build that pins new ke
 innship watch
 ```
 
-`watch` fails when storage holds a rotation `innship.toml` doesn't expect, including one waiting to take effect, when a file under `keys/` wasn't signed with the backup key, when the release list isn't signed with the current key, or when `keys/` isn't protected. It reads over the public `url` when there is one, so it needs no credentials. `init` adds a GitHub workflow that runs it every hour, and a failed run is how you hear about it.
+`watch` fails when:
+
+- storage holds a rotation `innship.toml` doesn't expect, including one waiting to take effect,
+- a file under `keys/` wasn't signed with the backup key,
+- the release list isn't signed with the current key,
+- `keys/` isn't protected.
+
+It reads over the public `url` when there is one, so it needs no credentials. On GitHub, `init` adds a workflow that runs it every hour, and a failed run is how you hear about it.
 
 ## Pinning keys in builds
 
-Apps pin the current keys, so a build can't be talked into trusting a retired key, even without a state directory:
+Apps pin the current keys, so a build can't be talked into trusting a retired one:
 
 ```sh
 innship key --env >> "$GITHUB_ENV"
@@ -102,9 +150,8 @@ let updater = Updater::new("example-app", URL, env!("INNSHIP_PUBLIC_KEY"), "exam
     .state_dir(data_dir.join("updates"));
 ```
 
-While a rotation is waiting, `key` prints the keys from before it, so a build never pins keys that haven't taken effect.
-
-The updater counts the wait from when it first saw the rotation, and remembers that in its state directory. Without one, the count starts again each time the app starts.
+- While a rotation is waiting, `key` prints the keys from before it, so a build never pins keys that haven't taken effect.
+- The updater counts the wait from when it first saw the rotation. **Without a state directory, the count starts again each time the app starts.**
 
 ## Where keys go
 
@@ -128,8 +175,13 @@ epoch = 0
 | `storage_credentials` | How CI's storage credentials are replaced | `r2`, `aws`, `command`, `manual`, `none` |
 | `lock` | How `keys/` is protected in storage | `r2`, `aws`, `manual`, `none` |
 | `backup` | Where the backup key is kept | `1password`, `keychain`, `file`, `env` |
+| `wait` | How long a rotation signed with only the backup key waits. It applies to ones already waiting too, so set it once. Apps should pass the same to `rotation_wait` | |
+| `epoch` | The rotation innship last wrote, which `watch` checks against | |
 
-`manual` tells you exactly what to do and waits, so every setup works, just with more typing. Without a `trigger`, innship tells you to run `innship resign` or `innship cosign` in CI, and waits for the co-signature itself. Without a `lock`, nothing protects `keys/`. `command` runs your own commands for anything innship has no provider for. `wait` is how long a rotation signed with only the backup key waits, and apps should pass the same to `rotation_wait`. It applies to every rotation, including ones already waiting, so set it once. `epoch` is the rotation innship last wrote, which `watch` checks against.
+- `manual` tells you exactly what to do and waits, so every setup works.
+- `command` runs [your own commands](#your-own-commands).
+- `trigger = "none"` makes innship tell you to run `innship resign` or `innship cosign` in CI. It waits for the co-signature itself.
+- `lock = "none"` leaves `keys/` unprotected.
 
 ### GitHub
 
@@ -141,7 +193,9 @@ workflow = "innship-keys.yml"
 ref = "main"
 ```
 
-innship uses the `gh` CLI, signed in as someone who can set the repository's secrets and run its workflows. Secrets go to `gh` on stdin. The workflow takes a `task` input, `resign` or `cosign`. Keeping the secrets in a deployment environment lets you require approval before a job can read them.
+innship uses the `gh` CLI, signed in as someone who can set the repository's secrets and run its workflows. Secrets go to `gh` on stdin. The workflow takes a `task` input, `resign` or `cosign`.
+
+With a deployment environment, you can require approval before a job can read the secrets.
 
 ### GitLab
 
@@ -152,7 +206,9 @@ environment = "production"   # the variables' environment scope
 ref = "main"
 ```
 
-innship uses `glab api`. Variables are masked. For `trigger = "gitlab"`, `init` prints a job to add to `.gitlab-ci.yml`, which runs `innship $INNSHIP_TASK` when the pipeline's `INNSHIP_TASK` variable is `resign` or `cosign`.
+innship uses `glab api`, and variables are masked.
+
+For `trigger = "gitlab"`, `init` prints a job to add to `.gitlab-ci.yml`. It runs `innship $INNSHIP_TASK` when the pipeline's `INNSHIP_TASK` variable is `resign` or `cosign`.
 
 ### 1Password
 
@@ -165,11 +221,11 @@ backup_item = "example-app backup key"
 account = "my.1password.com"
 ```
 
-With `secrets = "1password"`, CI's secrets are fields of one item, and CI reads them with a service account, such as with `1password/load-secrets-action` on GitHub, or `op read op://CI/example-app CI/INNSHIP_SIGNING_KEY` elsewhere. Rotating then never touches the CI system itself, so it works with any CI that can run `op`.
+**With `secrets = "1password"`,** CI's secrets are fields of one item, which CI reads with a service account. On GitHub that can be `1password/load-secrets-action`, and elsewhere `op read op://CI/example-app CI/INNSHIP_SIGNING_KEY`. Rotating never touches the CI system, so it works with any CI that can run `op`.
 
-With `backup = "1password"`, the backup key is unlocked with Touch ID or your password through the 1Password app, and syncs to your other devices.
+**With `backup = "1password"`,** you unlock the backup key with Touch ID or your password through the 1Password app, and it syncs to your other devices.
 
-The two vaults must be different, and the service account must only have access to the CI vault, or a leaked CI token could read the backup key. innship refuses to use the same vault for both. Keep in mind that someone who took over your own 1Password account could reach both, so keep the written sheet too.
+**The service account must only have access to the CI vault**, or a leaked CI token could read the backup key. innship refuses to use the same vault for both. Someone who took over your own 1Password account could still reach both, so keep the written sheet too.
 
 ### Cloudflare R2
 
@@ -179,7 +235,14 @@ account_id = "..."
 jurisdiction = "eu"          # only for buckets outside the default jurisdiction
 ```
 
-innship reads a Cloudflare API token from `CLOUDFLARE_API_TOKEN`, or uses your `wrangler login` when that isn't set. The token needs permission to edit account API tokens, to make and revoke CI's credentials, and to edit R2 storage, to set the bucket lock. wrangler's login can set the lock but can't make API tokens, so `init`, `rotate` and `breach` need `CLOUDFLARE_API_TOKEN` when `storage_credentials = "r2"`. CI's credentials are account API tokens that can only read and write this bucket, named `innship <name> epoch <n>`. The lock is a bucket lock rule that keeps everything under `keys/` forever.
+innship uses `CLOUDFLARE_API_TOKEN`, or your `wrangler login` when that isn't set.
+
+| To | You need |
+| --- | --- |
+| Make and revoke CI's credentials, with `storage_credentials = "r2"` | `CLOUDFLARE_API_TOKEN` that can edit account API tokens. wrangler's login can't |
+| Set the bucket lock, with `lock = "r2"` | Permission to edit R2 storage. wrangler's login works |
+
+CI's credentials are account API tokens that can only read and write this bucket, named `innship <name> epoch <n>`. The lock is a bucket lock rule that keeps everything under `keys/` forever.
 
 ### AWS
 
@@ -201,12 +264,20 @@ issue_credentials = "./scripts/new-storage-key.sh"
 revoke_credentials = "./scripts/revoke-storage-keys.sh"
 ```
 
-Every command runs in a shell with `INNSHIP_NAME` set to the `name` in the config. `set_secret` gets the value on stdin and the name in `{name}` and `INNSHIP_SECRET_NAME`. `trigger` runs with the terminal attached and `INNSHIP_TASK` set to `resign` or `cosign`, and should exit once that command has finished in CI, failing if it failed. `issue_credentials` prints `{"access_key_id": "...", "secret_access_key": "..."}`, with the label in `INNSHIP_CREDENTIALS_LABEL`. `revoke_credentials` revokes every credential except `INNSHIP_KEEP_ACCESS_KEY_ID` and prints what it revoked, one per line.
+Every command runs in a shell with `INNSHIP_NAME` set to the `name` in the config.
+
+| Command | What it gets | What it does |
+| --- | --- | --- |
+| `set_secret` | The value on stdin, and the name in `{name}` and `INNSHIP_SECRET_NAME` | Stores the secret |
+| `trigger` | `INNSHIP_TASK`, set to `resign` or `cosign`, and the terminal | Exits once that command has finished in CI, and fails if it failed |
+| `issue_credentials` | A label in `INNSHIP_CREDENTIALS_LABEL` | Prints `{"access_key_id": "...", "secret_access_key": "..."}` |
+| `revoke_credentials` | `INNSHIP_KEEP_ACCESS_KEY_ID` | Revokes every credential except that one, and prints what it revoked, one per line |
 
 ### Keeping the backup key
 
-`keychain` keeps the backup key in the macOS Keychain, the Windows Credential Manager, or the Secret Service on Linux, which GNOME Keyring and KWallet provide. A Linux server usually has no Secret Service, so use `file` or `1password` there.
-
-`file` keeps it in a file encrypted with a passphrase using Argon2id and XChaCha20-Poly1305, at `~/.innship/<name>.backup` unless `[keys.file]` gives a `path`. innship asks for the passphrase, or reads `INNSHIP_BACKUP_PASSPHRASE`.
-
-`env` leaves it to you: innship shows the key once at `init`, and reads it from `INNSHIP_BACKUP_KEY` whenever it needs it.
+| `backup` | Where it is |
+| --- | --- |
+| `1password` | In [1Password](#1password) |
+| `keychain` | The macOS Keychain, the Windows Credential Manager, or the Secret Service on Linux, which GNOME Keyring and KWallet provide. A Linux server usually has none |
+| `file` | A file encrypted with a passphrase using Argon2id and XChaCha20-Poly1305, at `~/.innship/<name>.backup` unless `[keys.file]` gives a `path`. innship asks for the passphrase, or reads `INNSHIP_BACKUP_PASSPHRASE` |
+| `env` | Wherever you put it. innship shows the key once at `init`, and reads it from `INNSHIP_BACKUP_KEY` |

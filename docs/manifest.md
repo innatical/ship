@@ -20,11 +20,14 @@ innship keeps every release under one storage prefix, which is served read-only 
 <prefix>/chunks/<sha256>                  a chunk of a chunked file, or a chunk list
 ```
 
-Everything under `<version>/`, `chunks/` and `keys/` is immutable and is uploaded with `Cache-Control: public, max-age=31536000, immutable`. Publishing the same version again only succeeds when the files are byte-for-byte the same, so a retried CI run is safe. Manifest signatures, channel pointers and the index change when they're re-signed, so they're uploaded with `Cache-Control: public, max-age=60`.
+| Files | `Cache-Control` |
+| --- | --- |
+| Everything under `<version>/`, `chunks/` and `keys/`, which never changes | `public, max-age=31536000, immutable` |
+| Manifest signatures, channel pointers and the index, which change when they're re-signed | `public, max-age=60` |
 
-`innship publish` uploads the files first, then the version's manifest, and the channel pointer last, so a client never sees a pointer to a release that isn't fully uploaded.
-
-The version directory uses the canonical version: no leading `v` and no `+build` metadata. `v1.2.3+abc` is stored as `1.2.3`.
+- `innship publish` uploads the files first, then the version's manifest, and the channel pointer last. A client never sees a pointer to a release that isn't fully uploaded.
+- Publishing the same version again only succeeds when the files are byte-for-byte the same, so a retried CI run is safe.
+- The version directory has no leading `v` and no `+build` metadata. `v1.2.3+abc` is stored as `1.2.3`.
 
 ## Manifest
 
@@ -49,44 +52,57 @@ The version directory uses the canonical version: no leading `v` and no `+build`
 }
 ```
 
-`schema` is always `1` for this format. Clients refuse any other value.
+A version's own manifest has no `channel`. A channel's pointer is the same manifest with its `channel` set and the current revoked list.
 
-`name` is the project's name from `innship.toml`. Clients refuse a manifest for a different name.
+| Field | What it holds | What clients do |
+| --- | --- | --- |
+| `schema` | Always `1` for this format | Refuse any other value |
+| `name` | The project's name from `innship.toml` | Refuse a different name |
+| `version` | A SemVer version, such as `1.3.0-beta.2` | [Compare versions](#ordering-versions) |
+| `build` | A random build id, only on a [private build](private.md) | |
+| `channel` | The channel this pointer belongs to | Refuse a pointer for a channel they don't follow, so it can't be replayed onto another |
+| `files` | Each file's name, lowercase hex SHA-256 and size in bytes | Check the download against them |
+| `requires` | The oldest version of each thing the release runs on | Don't run it if they lack one or have an older version |
+| `meta` | Anything else the publisher wants signed. innship never reads it | |
+| `revoked` | Every revoked version on every channel | [Move off them](#when-a-client-updates) |
+| `revoked_below` | Every version below this one is revoked too | The same |
+| `issued` | A Unix time, on pointers and the index | With a state directory, refuse one issued before the newest they've trusted |
+| `expires` | A Unix time, on pointers and the index when `lifetime` is set | Refuse an expired one |
 
-`version` is a SemVer version: `MAJOR.MINOR.PATCH` with an optional pre-release, such as `1.3.0-beta.2`. Build metadata is ignored when ordering. A release sorts above its pre-releases, and pre-releases whose last dot-separated part is a number sort by that number, so `beta.10` is newer than `beta.9`.
+- File names are made of letters, digits, `.`, `-`, `_` and `+`.
+- Names in `requires` are lowercase letters, digits, `-` and `_`.
+- A file can have `chunks`, the SHA-256 and size of its chunk list, instead of being stored under `<version>/`. See [Chunked files](#chunked-files).
+- In a private build, each file also has an `encrypted` object that says where its ciphertext is stored and how it was encrypted.
 
-`build` is present only on a private build, and holds its random build id. Private builds are described in [private.md](private.md).
+### Ordering versions
 
-`channel` names the channel this pointer belongs to. A version's own manifest has no `channel`; a pointer is the same manifest with its channel set and the current revoked list. Clients refuse a pointer for a channel other than the one they follow, so a pointer can't be replayed onto another channel.
-
-`files` maps each file name to its lowercase hex SHA-256 and its size in bytes. In a private build each file also has an `encrypted` object that says where its ciphertext is stored and how it was encrypted. File names are plain names made of letters, digits, `.`, `-`, `_` and `+`.
-
-A file can have `chunks`, the SHA-256 and size of its chunk list, instead of being stored under `<version>/`. See [Chunked files](#chunked-files).
-
-`requires` maps names to the oldest version of each that the release runs on. A client that doesn't provide a name, or provides an older version, can't run the release. Names are lowercase letters, digits, `-` and `_`.
-
-`meta` holds anything else the publisher wants signed with the release. innship never reads it.
-
-`revoked` lists every revoked version on every channel, and every version below `revoked_below` is revoked too.
-
-`issued` and `expires` are Unix times on pointers and the index. `expires` is only there when `lifetime` is set. A client refuses an expired one, and with a state directory, one issued before the newest it has trusted.
+- A release sorts above its pre-releases.
+- Pre-releases whose last dot-separated part is a number sort by that number, so `beta.10` is newer than `beta.9`.
+- Build metadata is ignored.
 
 ## Chunked files
 
-A chunked file is stored as chunks cut by content-defined chunking. Each chunk is stored at `chunks/<sha256>`, named by the SHA-256 of its bytes, and is shared by every release that has it. The chunk list is stored the same way, under its own SHA-256:
+A chunked file is stored as chunks cut by content-defined chunking. Each chunk is at `chunks/<sha256>`, named by the SHA-256 of its bytes, and is shared by every release that has it. The chunk list is stored the same way, under its own SHA-256:
 
 ```
 innship-chunks 1\n
 then, for each chunk in order: its 32-byte SHA-256, then its size as a 4-byte little-endian number
 ```
 
-The manifest signs the chunk list's hash, and the list's sizes add up to the file's `size`. A client checks the list, each chunk and the whole file against their hashes. Chunks it already has in other files on disk don't need downloading, because the same bytes always split into the same chunks.
+The manifest signs the chunk list's hash, and the list's sizes add up to the file's `size`. A client checks the list, each chunk and the whole file against their hashes. It doesn't download chunks it already has in other files, because the same bytes always split into the same chunks.
 
 Chunks are cut with a gear hash over the bytes. A chunk is between 128 KiB and 2 MiB long, and about 512 KiB on average. The gear table, masks and bounds are part of the format and are fixed in `innship-core`'s `chunks` module.
 
 ## Index
 
-`index.json` has the same `schema`, `name`, `revoked`, `revoked_below`, `issued` and `expires` as a pointer, and two more fields. `channels` maps each channel to the public release it's on. `releases` lists every public release, newest first, as its manifest plus `channels`, the channels that have ever pointed at it. Private builds are never listed.
+`index.json` has the same `schema`, `name`, `revoked`, `revoked_below`, `issued` and `expires` as a pointer, and two more fields:
+
+| Field | What it holds |
+| --- | --- |
+| `channels` | The public release that each channel is on |
+| `releases` | Every public release, newest first, as its manifest plus `channels`, the channels that have ever pointed at it |
+
+Private builds are never listed.
 
 A client on a channel can run a listed release when it has been on that channel, isn't revoked, and its requirements are met. It picks the newest such release that the rules below let it move to.
 
@@ -105,20 +121,31 @@ A rotation names the key that signs the project's releases from its epoch on, an
 }
 ```
 
-`releases` lists every release manifest the new key may re-sign, by its storage key and SHA-256. `innship resign` re-signs exactly these, revokes any other public version and rebuilds the channel pointers and the index from them.
+| Field | What it holds |
+| --- | --- |
+| `releases` | Every release manifest the new key may re-sign, by its storage key and SHA-256. `innship resign` re-signs exactly these, revokes any other public version, and rebuilds the channel pointers and the index |
+| `backup` | A new backup public key, which signs every rotation after this one. `innship backup rotate` writes a rotation with it that keeps the signing key and has no `releases`. `innship resign` ignores that one |
 
-A rotation can also carry `backup`, a new backup public key, which signs every rotation after it. `innship backup rotate` writes one that keeps the signing key, with no `releases`, and `innship resign` ignores it.
+| Signature | Made with | Over |
+| --- | --- | --- |
+| `.sig`, always | The backup key | The project's context followed by `key-rotation\n`, so no release signature can pass as one |
+| `.cosig`, sometimes | The signing key | The context followed by `key-rotation-cosign\n` |
 
-A rotation is always signed with the backup key over the project's context followed by `key-rotation\n`, so no release signature can pass as one. It may also be co-signed with the signing key over the context followed by `key-rotation-cosign\n`, in `.cosig`. It's written once and never changed: the signatures first, then the rotation.
+The signatures are written first and then the rotation, and none of them ever change.
 
-A client that knows the backup key walks the rotations before it trusts anything signed. Starting after the newest epoch it trusts, it fetches `keys/<epoch>.json` for each epoch in turn until one is missing, then goes through them in order:
+### How a client follows rotations
+
+A client that knows the backup key does this before it trusts anything signed. Starting after the newest epoch it trusts, it fetches `keys/<epoch>.json` for each epoch in turn until one is missing. Then it goes through them in order:
 
 - A rotation the trusted backup key signed and the trusted signing key co-signed takes effect at once, and replaces any rotation still waiting.
 - A rotation only the trusted backup key signed waits. While it does, the client trusts no signing key at all. A later one only the backup key signed replaces it and starts the wait again.
 - A waiting rotation takes effect once it has waited, by default three days from when the client first saw it, before the rotations after it are checked against the keys it names.
 - Any other file is skipped, so writing junk at an epoch can't block a later rotation.
 
-Taking effect means moving to the rotation's key, and to its new backup key if it has one. With a state directory, the client remembers the newest keys and epoch it reached and when it first saw each waiting rotation. An app can pin a newer key and its epoch with `key_epoch`, and the client never follows a rotation at or below that epoch.
+Taking effect means moving to the rotation's key, and to its new backup key if it has one.
+
+- With a state directory, the client remembers the newest keys and epoch it reached, and when it first saw each waiting rotation.
+- An app can pin a newer key and its epoch with `key_epoch`. The client never follows a rotation at or below that epoch.
 
 ## Signatures
 
@@ -128,15 +155,26 @@ Each `manifest.json` has a detached signature beside it in `manifest.json.sig`. 
 signature = ML-DSA-65.Sign(secret key, context || manifest bytes)
 ```
 
-The context is a short string from `innship.toml`, such as `example-app/v1\n`. It ties signatures to one project, so a key shared between projects can't move a manifest from one to the other.
+| Part | Format |
+| --- | --- |
+| Context | A short string from `innship.toml`, such as `example-app/v1\n`. It ties signatures to one project, even when projects share a key |
+| Secret key | The 32-byte ML-DSA key generation seed, as base64url without padding |
+| Public key | The 1952-byte encoded verifying key, as standard base64 |
 
-The secret key is the 32-byte ML-DSA key generation seed, written as base64url without padding. The public key is the 1952-byte encoded verifying key, written as standard base64. innship signs with the deterministic variant; clients verify either variant.
+innship signs with the deterministic variant, and clients verify either variant.
 
 ## Channels
 
-A channel is a name such as `stable` or `beta` with a pointer to one release. `innship publish` points the release's channel at it, `innship promote` points another channel at an existing release, and `innship revoke` pulls a release.
+A channel is a name such as `stable` or `beta` with a pointer to one release.
 
-Revoking adds the version to every pointer's revoked list and moves each channel that was on it to the newest earlier release that isn't revoked. The `stable` channel never falls back to a pre-release. `innship revoke --below` raises `revoked_below` and moves each channel on a revoked version to the newest release it has carried that isn't.
+| Command | What it does to channels |
+| --- | --- |
+| `innship publish` | Points the release's channel at it |
+| `innship promote` | Points another channel at an existing release |
+| `innship revoke` | Adds the version to every pointer's revoked list, and moves each channel that was on it to the newest earlier release that isn't revoked |
+| `innship revoke --below` | Raises `revoked_below`, and moves each channel on a revoked version to the newest release it has carried that isn't |
+
+The `stable` channel never falls back to a pre-release.
 
 A channel that includes others in `innship.toml` moves along when one of them moves to a newer release than it's on.
 
