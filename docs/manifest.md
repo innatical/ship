@@ -173,6 +173,7 @@ A channel is a name such as `stable` or `beta` with a pointer to one release.
 | `innship promote` | Points another channel at an existing release |
 | `innship revoke` | Adds the version to every pointer's revoked list, and moves each channel that was on it to the newest earlier release that isn't revoked |
 | `innship revoke --below` | Raises `revoked_below`, and moves each channel on a revoked version to the newest release it has carried that isn't |
+| `innship delete` | Revokes the version, then removes it from the index and storage. Publishing it again takes it off every pointer's revoked list |
 
 The `stable` channel never falls back to a pre-release.
 

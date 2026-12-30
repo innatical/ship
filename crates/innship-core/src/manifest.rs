@@ -95,6 +95,11 @@ impl Revoked {
         self.versions.dedup();
     }
 
+    /// Takes `version` off the list. Everything below `below` stays revoked.
+    pub fn remove(&mut self, version: &Version) {
+        self.versions.retain(|v| v != version);
+    }
+
     pub fn raise_floor(&mut self, below: Version) {
         if self.below.as_ref().is_none_or(|current| *current < below) {
             self.below = Some(below);

@@ -646,7 +646,10 @@ impl Releases<'_> {
         if !missing.is_empty() {
             bail!("innship.toml's assets aren't all here: missing {missing:?}");
         }
-        let state = self.state()?;
+        let mut state = self.state()?;
+        if !private {
+            self.reuse_deleted(&mut state, &version)?;
+        }
         self.check_move(
             &channel,
             (&version, private),
@@ -819,6 +822,9 @@ impl Releases<'_> {
     pub fn finish(&self, published: &Published, secret: &SecretKey) -> Result<()> {
         let release = self.read_signed(&published.key)?.context("the release vanished")?;
         let mut state = self.state()?;
+        if !release.is_private() {
+            self.reuse_deleted(&mut state, &published.version)?;
+        }
         self.point_in(&mut state, &published.channel, &release);
         self.save(&mut state, secret)
     }
@@ -867,6 +873,50 @@ impl Releases<'_> {
         }
         state.revoked.add(version);
         Ok(self.move_off(&mut state, &entries, secret, &BTreeSet::new(), false)?.0)
+    }
+
+    /// Revokes a version if it isn't yet, then removes its public release and private builds from the index and
+    /// storage. It stays revoked, so clients still move off it, until it's published again. Chunks stay, since other
+    /// releases may share them. Returns the channels that moved and where to.
+    pub fn delete(&self, id: &str, secret: &SecretKey) -> Result<Vec<(String, Version)>> {
+        let version = Version::parse(id).with_context(|| format!("{id:?} isn't a version like 1.2.3"))?;
+        let entries: Vec<Entry> = self.entries()?.into_iter().filter(|e| e.version == version).collect();
+        if entries.is_empty() {
+            bail!("{version} isn't published");
+        }
+        let moved = match self.state()?.revoked.contains(&version) {
+            true => Vec::new(),
+            false => self.revoke(id, secret)?,
+        };
+        let mut state = self.state()?;
+        state
+            .index
+            .releases
+            .retain(|listed| listed.release.parsed_version().ok().as_ref() != Some(&version));
+        self.save(&mut state, secret)?;
+        for entry in entries {
+            let manifest = entry.key();
+            let dir = manifest.strip_suffix(MANIFEST).expect("manifest keys end in its name");
+            for key in self.storage.list(dir)?.iter().filter(|key| **key != manifest) {
+                self.storage.delete(key)?;
+            }
+            // Last, so an interrupted delete can be run again
+            self.storage.delete(&manifest)?;
+        }
+        Ok(moved)
+    }
+
+    /// Lifts the revocation of a deleted version, which is revoked but no longer in the index, on every channel.
+    fn reuse_deleted(&self, state: &mut State, version: &Version) -> Result<()> {
+        if !state.revoked.versions.contains(version)
+            || state.index.get(version).is_some()
+            || self.entries()?.iter().any(|e| e.version == *version && e.build.is_some())
+        {
+            return Ok(());
+        }
+        state.revoked.remove(version);
+        state.changed = state.channels.keys().cloned().collect();
+        Ok(())
     }
 
     /// Revokes every version below `floor` and moves each channel on one to the newest release it has carried that's
@@ -1406,6 +1456,49 @@ mod tests {
         assert_eq!(index.channels[STABLE], "1.0.0");
         assert_eq!(index.get(&Version::parse("1.0.0").unwrap()).unwrap().channels, ["beta", STABLE]);
         assert!(index.freshness.expires.unwrap() > index.freshness.issued.unwrap());
+    }
+
+    #[test]
+    fn deletes_a_version_so_it_can_be_published_again() {
+        let f = Fixture::new("delete");
+        let releases = f.releases();
+        let version = Version::parse("1.1.0-beta.2").unwrap();
+        f.publish("1.0.0", None).unwrap();
+        f.publish("1.1.0-beta.1", None).unwrap();
+        f.publish("1.1.0-beta.2", None).unwrap();
+        releases.promote("1.1.0-beta.1", "canary", false, &f.secret).unwrap();
+        let republish = |contents: &str| {
+            let file = f.dir.join("dist").join("app-linux-x86_64.AppImage");
+            std::fs::write(&file, contents).unwrap();
+            let files = [file];
+            let published = releases.publish(&Publish::new("1.1.0-beta.2", &files), &f.secret)?;
+            releases.finish(&published, &f.secret)
+        };
+
+        releases.revoke("1.1.0-beta.2", &f.secret).unwrap();
+        assert!(republish("new").is_err());
+        assert!(releases.delete("1.1.0-beta.2", &f.secret).unwrap().is_empty());
+        assert!(f.storage.list("1.1.0-beta.2/").unwrap().is_empty());
+        assert!(!f.storage.list("1.1.0-beta.1/").unwrap().is_empty());
+        assert!(f.index().get(&version).is_none());
+        for pointer in releases.channels().unwrap().values() {
+            assert_eq!(pointer.revoked, ["1.1.0-beta.2"]);
+        }
+        assert!(releases.delete("1.1.0-beta.2", &f.secret).is_err());
+
+        republish("new").unwrap();
+        assert_eq!(f.on("beta"), "1.1.0-beta.2");
+        assert!(f.index().revoked.is_empty());
+        for pointer in releases.channels().unwrap().values() {
+            assert!(pointer.revoked.is_empty());
+        }
+        let listed = f.index().get(&version).unwrap().release.clone();
+        assert_eq!(listed.files["app-linux-x86_64.AppImage"].sha256, sha256_hex(b"new"));
+
+        let moved = releases.delete("1.1.0-beta.2", &f.secret).unwrap();
+        assert_eq!(moved, [("beta".to_owned(), Version::parse("1.1.0-beta.1").unwrap())]);
+        assert!(releases.delete("1.0.0", &f.secret).is_err());
+        assert_eq!(f.on(STABLE), "1.0.0");
     }
 
     #[test]

@@ -146,6 +146,8 @@ enum Commands {
         #[arg(long, conflicts_with = "version")]
         below: Option<String>,
     },
+    /// Revokes a release and deletes its files, so its version can be published again.
+    Delete { version: String },
     /// Re-signs the channel pointers and the index so they don't expire. Run it on a schedule when lifetime is set.
     Refresh,
     /// Makes the project's signing and backup keys, puts each where it belongs, and writes innship.toml.
@@ -502,6 +504,15 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 (None, None) => bail!("name a version or pass --below"),
             };
+            for (channel, to) in moved {
+                ui::done(format!("{} is on {}", ui::em(channel), ui::em(to)));
+            }
+            Ok(())
+        }
+        Commands::Delete { version } => {
+            let project = Project::open(&cli, config)?;
+            let moved = project.releases().delete(version, &project.signing_key()?)?;
+            ui::done(format!("deleted {}", ui::em(version)));
             for (channel, to) in moved {
                 ui::done(format!("{} is on {}", ui::em(channel), ui::em(to)));
             }

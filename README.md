@@ -152,6 +152,7 @@ innship publish --version v1.3.0-beta.1 dist/*     # pre-releases go to beta unl
 innship promote 1.3.0-beta.1 --to canary           # point another channel at a published release
 innship revoke 1.2.0                               # pull 1.2.0 and move its channels back
 innship revoke --below 1.2.0                       # pull everything older than 1.2.0
+innship delete 1.3.0-beta.1                        # revoke it and delete its files, so the version can be reused
 innship status                                     # show channels and versions
 innship refresh                                    # re-sign pointers before they expire
 innship init                                       # make the keys and put each where it belongs
@@ -179,6 +180,7 @@ innship macos notarize example-app-macos.dmg       # notarize, staple and check
 ```
 
 - **To take a release back, revoke it.** Clients on a revoked version move to their channel's release even when it's older. Otherwise they only move forward.
+- **Only reuse a version that few people have installed.** A deleted version stays revoked until you publish it again. A client that didn't check for updates in between keeps the old files until the next version.
 - `publish` and `promote` refuse to move a channel to an older release, or a pre-release onto `stable`, unless you pass `--force`.
 - `publish --github-release <tag>` also attaches the files and signed manifest to a GitHub release. The manifest is named `<name>-manifest.json`, so several projects can share one release.
 - Every change also rewrites `index.json`, a signed list of every public release and the channels it has been on.
